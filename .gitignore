@@ -35,3 +35,6 @@ dist/
 
 # docker compose .env (we don't use it; defensive)
 .env
+
+# Local-only operator handoff doc
+HANDOFF.md
