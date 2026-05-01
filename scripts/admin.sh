@@ -6,11 +6,11 @@
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 source "$SCRIPT_DIR/config.sh"
 
-C_GREEN='\033[32m'
-C_RED='\033[31m'
-C_DIM='\033[2m'
-C_BOLD='\033[1m'
-C_RESET='\033[0m'
+C_GREEN=$'\033[32m'
+C_RED=$'\033[31m'
+C_DIM=$'\033[2m'
+C_BOLD=$'\033[1m'
+C_RESET=$'\033[0m'
 
 # Apply changes by re-rendering squid + restarting the container. Silent
 # unless the manager.sh subprocess prints something.

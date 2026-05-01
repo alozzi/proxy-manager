@@ -372,13 +372,13 @@ case "${1:-status}" in
         ;;
 
     recent)
-        local count="${2:-10}"
+        count="${2:-10}"
         print_header "RECENT ACTIVITY"
         tail -n "$count" "$LOG_FILE" 2>/dev/null | while IFS= read -r line; do
-            local ts="${line:0:19}"
-            local msg="${line#*\[PROXY\] }"
+            ts="${line:0:19}"
+            msg="${line#*\[PROXY\] }"
             msg="${msg:0:32}"
-            local lower="${msg,,}"
+            lower="${msg,,}"
             case "$lower" in
                 *error*|*fail*)         print_row "$ts" "$msg" "$C_RED" ;;
                 *refreshed*|*started*)  print_row "$ts" "$msg" "$C_GREEN" ;;
