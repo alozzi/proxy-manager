@@ -409,11 +409,16 @@ case "${1:-status}" in
 
     enable)
         log_message "Enabling auto-startup cron jobs..."
-        local script_path; script_path=$(readlink -f "$0")
+        script_path=$(readlink -f "$0")
+        # MONITOR_INTERVAL is in seconds (yaml schema), but cron speaks
+        # minutes; convert and clamp to a sane range.
+        cron_min=$(( MONITOR_INTERVAL / 60 ))
+        (( cron_min < 1 )) && cron_min=1
+        (( cron_min > 59 )) && cron_min=5
         (crontab -l 2>/dev/null | grep -v "$CRON_TAG"; \
-         echo "*/${MONITOR_INTERVAL} * * * * $script_path monitor >/dev/null 2>&1 # $CRON_TAG"; \
+         echo "*/${cron_min} * * * * $script_path monitor >/dev/null 2>&1 # $CRON_TAG"; \
          echo "@reboot sleep 30 && $script_path up >/dev/null 2>&1 # $CRON_TAG") | crontab -
-        echo "Auto-startup enabled"
+        echo "Auto-startup enabled (monitor every ${cron_min} min, restart on reboot)"
         ;;
 
     disable)
