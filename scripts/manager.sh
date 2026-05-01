@@ -64,13 +64,18 @@ render_squid_conf() {
         -e "s|{{UPSTREAM_PORT}}|$UPSTREAM_PORT|g" \
         -e "s|{{AUTH_LOGIN}}|$login|g" \
         "$SQUID_TEMPLATE" > "$tmp"
-    # Inject custom ports (multi-line replacement; sed on multi-line is awkward
-    # so we do it via a marker sentinel + in-place file edit).
+    # Inject custom ports (multi-line replacement).
     awk -v ports="$custom_ports" '
         /\{\{CUSTOM_PORTS\}\}/ { print ports; next }
         { print }
     ' "$tmp" > "$tmp.2" && mv "$tmp.2" "$tmp"
-    mv "$tmp" "$SQUID_CONFIG"
+    # In-place rewrite via `cat >` keeps the SAME inode. `mv` would replace
+    # the file with a fresh inode, which breaks Docker's bind-mount: the
+    # container ends up holding the old inode and `squid -k reconfigure`
+    # fails with a "Stale file handle" error. cat-redirect lets us hot-
+    # reload squid instead of restarting the whole container.
+    cat "$tmp" > "$SQUID_CONFIG"
+    rm -f "$tmp"
 }
 
 # ─── Container control ────────────────────────────────────────────────────
@@ -105,6 +110,20 @@ restart_container() {
     fi
 }
 
+# Hot-reload squid inside the running container without dropping connections.
+# Falls back to `docker restart` on failure.
+reload_squid() {
+    if ! container_running; then
+        start_container
+        return $?
+    fi
+    if docker exec "$CONTAINER_NAME" squid -k reconfigure >/dev/null 2>&1; then
+        return 0
+    fi
+    log_message "Hot reload failed; falling back to container restart"
+    docker restart "$CONTAINER_NAME" >/dev/null 2>&1
+}
+
 stop_container() {
     if container_running; then
         log_message "Stopping container: $CONTAINER_NAME"
@@ -114,17 +133,16 @@ stop_container() {
 
 # ─── Auth refresh ─────────────────────────────────────────────────────────
 update_proxy_auth() {
-    log_message "Refreshing proxy auth (rendering squid.conf + restart)"
+    log_message "Refreshing proxy auth (render + hot reload)"
     if ! render_squid_conf; then
         return 1
     fi
-    restart_container
-    sleep 2
+    reload_squid
     if container_running; then
         log_message "Auth refreshed; container healthy"
         return 0
     fi
-    log_message "ERROR: Container not running after restart"
+    log_message "ERROR: Container not running after reload"
     return 1
 }
 
