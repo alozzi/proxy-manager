@@ -1,0 +1,16 @@
+---
+# Profile and listen-port are interpolated from env vars set by manager.sh
+# (sourced from proxy.conf.yaml). Defaults make `docker compose` runnable
+# directly for a quick check, but the canonical entry point is `proxy up`.
+services:
+  squid:
+    image: ubuntu/squid:latest
+    container_name: ${PROFILE:-default}
+    ports:
+      - "${LOCAL_PORT:-3128}:3128"
+    volumes:
+      - ./conf/${PROFILE:-default}/squid.conf:/etc/squid/squid.conf
+      - ./conf/${PROFILE:-default}/bypass.txt:/etc/squid/bypass.txt:ro
+      - ./conf/${PROFILE:-default}/domains.txt:/etc/squid/domains.txt:ro
+      - ./conf/${PROFILE:-default}/cache:/var/spool/squid
+    restart: unless-stopped

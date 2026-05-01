@@ -1,0 +1,6 @@
+# Custom services hosted on non-standard ports. Format: HOST:PORT
+# (one per line). The port is added to the proxy's SSL_ports allowlist
+# so CONNECT to that port succeeds. The host part is informational.
+
+# minio.example.com:9000
+# console.example.com:9443

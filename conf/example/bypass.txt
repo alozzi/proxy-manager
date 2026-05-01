@@ -1,0 +1,8 @@
+# Domains that bypass the upstream proxy and connect directly.
+# One entry per line. Use a leading dot for "subdomains of":
+#   .example.com   matches example.com and any *.example.com
+#   foo.example.com  matches that exact host
+
+# .example.com
+# .internal.example.io
+# specific.host.example.com:9090

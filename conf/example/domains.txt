@@ -1,0 +1,7 @@
+# Domains that route through the upstream (parent) proxy.
+# One entry per line. Use a leading dot for "subdomains of":
+#   .corp.example.com    matches *.corp.example.com
+#   sso.example.com      matches that exact host
+
+# .corp.example.com
+# .example.io

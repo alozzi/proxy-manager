@@ -1,0 +1,53 @@
+# Squid forward-proxy config template.
+# Rendered at runtime by manager.sh into conf/<profile>/squid.conf
+# on every auth refresh — do NOT edit the rendered file directly.
+#
+# Placeholders substituted at render time:
+#   {{LOCAL_PORT}}     — local listen port
+#   {{UPSTREAM_HOST}}  — parent proxy hostname
+#   {{UPSTREAM_PORT}}  — parent proxy port
+#   {{AUTH_LOGIN}}     — username:password,totp (refreshed every TOTP step)
+#   {{CUSTOM_PORTS}}   — extra `acl SSL_ports port …` lines from ports.txt
+
+# Standard SSL ports
+acl SSL_ports port 443
+
+# Standard safe ports (RFC 7230 / Squid defaults)
+acl Safe_ports port 80
+acl Safe_ports port 21
+acl Safe_ports port 443
+acl Safe_ports port 70
+acl Safe_ports port 210
+acl Safe_ports port 1025-65535
+acl Safe_ports port 280
+acl Safe_ports port 488
+acl Safe_ports port 591
+acl Safe_ports port 777
+
+# Custom SSL ports (from ports.txt)
+{{CUSTOM_PORTS}}
+
+acl CONNECT method CONNECT
+
+http_access deny !Safe_ports
+http_access deny CONNECT !SSL_ports
+http_access allow all
+
+http_port {{LOCAL_PORT}}
+
+# Domain ACLs — files mounted from conf/<profile>/ on the host.
+acl bypass   dstdomain "/etc/squid/bypass.txt"
+acl upstream dstdomain "/etc/squid/domains.txt"
+
+# Parent (upstream) proxy with auth refreshed every TOTP step.
+cache_peer {{UPSTREAM_HOST}} parent {{UPSTREAM_PORT}} 0 no-query no-digest login={{AUTH_LOGIN}}
+
+cache_peer_access {{UPSTREAM_HOST}} deny  bypass
+cache_peer_access {{UPSTREAM_HOST}} allow upstream
+cache_peer_access {{UPSTREAM_HOST}} deny  all
+
+always_direct allow bypass
+never_direct  allow upstream !bypass
+always_direct allow !upstream
+
+request_header_access Authorization allow all

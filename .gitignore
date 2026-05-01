@@ -1,0 +1,37 @@
+# Local config — contains credentials.
+proxy.conf.yaml
+
+# Profile runtime data: each profile dir under conf/ is gitignored entirely.
+# The committed sanitized starting point lives under conf/example/.
+conf/*
+!conf/example/
+!conf/squid.conf.template
+!conf/.gitkeep
+
+# Logs
+logs/
+
+# Runtime state and locks
+.state
+.proxy-manager.pid
+*.lock
+*.pid
+
+# Distribution artifacts
+dist/
+*.zip
+
+# Editor / OS junk
+*.swp
+*.swo
+*~
+.DS_Store
+.fuse_hidden*
+*.backup-*
+
+# Tooling
+.mcp.json
+.claude/
+
+# docker compose .env (we don't use it; defensive)
+.env

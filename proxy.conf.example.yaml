@@ -1,0 +1,46 @@
+# Proxy Manager Configuration
+# Copy to proxy.conf.yaml and fill in your values.
+# Supports ${VAR} interpolation from environment variables, so secrets can
+# live in your shell env (export PROXY_PASSWORD=...) rather than this file.
+
+# Profile name. Used as the docker container name and the directory name
+# under conf/ that holds runtime files (squid.conf, bypass/domains lists).
+profile: default
+
+# Upstream proxy authentication.
+# `static-password` + a 6-digit TOTP code are concatenated as `pw,totp` and
+# sent to the upstream proxy on each refresh.
+auth:
+  username: ${PROXY_USER}                 # e.g. user@company.com
+  static-password: ${PROXY_PASSWORD}      # the long static password issued to you
+  totp-secret: ${PROXY_TOTP_SECRET}       # base32 TOTP seed (RFC 4648)
+
+# The upstream parent proxy this manager forwards to.
+upstream:
+  host: proxy.your-org.example
+  port: 3128
+
+# Local Squid listener.
+local:
+  port: 3128
+
+# Test endpoints used by `proxy test` and `proxy top` probes.
+#   direct-url   — should resolve & return 200 even without the upstream proxy
+#                  (sanity check that local Squid is up).
+#   upstream-url — a URL that only resolves through the upstream proxy
+#                  (validates auth + upstream reachability). Leave blank to
+#                  skip this probe.
+test:
+  direct-url: https://www.google.com
+  upstream-url:
+
+# Timing
+timing:
+  totp-period: 30                         # TOTP step (RFC 6238 default; rarely change)
+  refresh-margin: 5                       # refresh N seconds before each rollover
+  monitor-interval: 300                   # cron monitor period (seconds)
+
+# Path overrides (defaults are derived from the install directory)
+paths:
+  # install-dir: /opt/proxy-manager
+  # log-file:    /var/log/proxy-manager.log
