@@ -1,13 +1,5 @@
-# Squid forward-proxy config template.
-# Rendered at runtime by manager.sh into conf/<profile>/squid.conf
-# on every auth refresh — do NOT edit the rendered file directly.
-#
-# Placeholders substituted at render time:
-#   {{LOCAL_PORT}}     — local listen port
-#   {{UPSTREAM_HOST}}  — parent proxy hostname
-#   {{UPSTREAM_PORT}}  — parent proxy port
-#   {{AUTH_LOGIN}}     — username:password,totp (refreshed every TOTP step)
-#   {{CUSTOM_PORTS}}   — extra `acl SSL_ports port …` lines from ports.txt
+# Squid template — rendered by manager.sh into conf/<profile>/squid.conf
+# every TOTP step. See CLAUDE.md for placeholder docs.
 
 # Standard SSL ports
 acl SSL_ports port 443
