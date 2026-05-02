@@ -61,6 +61,9 @@ AUTH_USER=$(_yaml '.auth.username')
 AUTH_PASSWORD=$(_yaml '.auth.static-password')
 AUTH_TOTP_SECRET=$(_yaml '.auth.totp-secret')
 AUTH_TOKEN_FETCH_CMD=$(_yaml '.auth.token-fetch-cmd')
+AUTH_SESSION_COOKIE=$(_yaml '.auth.session-cookie')
+AUTH_TOKEN_REFRESH_INTERVAL=$(_yaml '.auth.token-refresh-interval')
+AUTH_TOKEN_REFRESH_INTERVAL="${AUTH_TOKEN_REFRESH_INTERVAL:-300}"
 
 UPSTREAM_HOST=$(_yaml '.upstream.host')
 UPSTREAM_PORT=$(_yaml '.upstream.port')
@@ -99,9 +102,15 @@ LOCK_FILE="/tmp/proxy-manager-${PROFILE}.lock"
 STOPPED_FILE="/tmp/proxy-manager-${PROFILE}.stopped"
 CONTAINER_NAME="$PROFILE"
 CRON_TAG="proxy-manager-${PROFILE}"
+# Persistent probe state dir, shared between the manager daemon (writer)
+# and `proxy top` (reader). Lives in /tmp so it's profile-scoped and
+# resets on reboot — probe histories rebuild themselves from access.log
+# on the first probe cycle after the daemon starts.
+STATE_DIR="/tmp/proxy-manager-${PROFILE}.state"
 
 mkdir -p "$(dirname "$LOG_FILE")"
 mkdir -p "$PROFILE_DIR"
+mkdir -p "$STATE_DIR"
 
 # ─── Validate required fields ─────────────────────────────────────────────
 _config_errors=0
@@ -131,9 +140,10 @@ fi
 
 export _STATE_FILE PROFILE
 export AUTH_USER AUTH_PASSWORD AUTH_TOTP_SECRET AUTH_TOKEN_FETCH_CMD
+export AUTH_SESSION_COOKIE AUTH_TOKEN_REFRESH_INTERVAL
 export UPSTREAM_HOST UPSTREAM_PORT LOCAL_PORT
 export TEST_DIRECT_URL TEST_UPSTREAM_URL TEST_PRODUCTION_URL
 export TOTP_PERIOD REFRESH_MARGIN MONITOR_INTERVAL
 export INSTALL_DIR LOG_FILE PROFILE_DIR
 export SQUID_TEMPLATE SQUID_CONFIG BYPASS_FILE DOMAINS_FILE PORTS_FILE
-export PID_FILE LOCK_FILE STOPPED_FILE CONTAINER_NAME CRON_TAG
+export PID_FILE LOCK_FILE STOPPED_FILE CONTAINER_NAME CRON_TAG STATE_DIR

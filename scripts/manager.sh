@@ -7,6 +7,7 @@
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 source "$SCRIPT_DIR/config.sh"
+source "$SCRIPT_DIR/probes.sh"
 
 log_message() {
     mkdir -p "$(dirname "$LOG_FILE")"
@@ -264,7 +265,7 @@ show_status() {
         local code
         code=$(curl -x "http://localhost:${LOCAL_PORT}" -I "$TEST_DIRECT_URL" \
                --connect-timeout 5 -s -o /dev/null -w "%{http_code}" 2>/dev/null)
-        if [[ "$code" =~ ^(200|301|302)$ ]]; then
+        if [[ "$code" =~ ^(200|201|204|301|302|303|307|308)$ ]]; then
             print_row "Direct test" "OK ($code)" "$C_GREEN"
         else
             print_row "Direct test" "FAILED (${code:-no-response})" "$C_RED"
@@ -281,7 +282,7 @@ test_connectivity() {
     local code
     code=$(curl -x "http://localhost:${LOCAL_PORT}" -I "$url" \
            --connect-timeout 5 -s -o /dev/null -w "%{http_code}" 2>/dev/null)
-    if [[ "$code" =~ ^(200|301|302)$ ]]; then
+    if [[ "$code" =~ ^(200|201|204|301|302|303|307|308)$ ]]; then
         print_row "Through local proxy" "OK ($code)" "$C_GREEN"
     else
         print_row "Through local proxy" "FAILED (${code:-no-response})" "$C_RED"
@@ -290,7 +291,7 @@ test_connectivity() {
         local code2
         code2=$(curl -x "http://localhost:${LOCAL_PORT}" -I "$TEST_UPSTREAM_URL" \
                 --connect-timeout 5 -s -o /dev/null -w "%{http_code}" 2>/dev/null)
-        if [[ "$code2" =~ ^(200|301|302)$ ]]; then
+        if [[ "$code2" =~ ^(200|201|204|301|302|303|307|308)$ ]]; then
             print_row "Via upstream proxy" "OK ($code2)" "$C_GREEN"
         else
             print_row "Via upstream proxy" "FAILED (${code2:-no-response})" "$C_RED"
@@ -303,15 +304,17 @@ test_connectivity() {
 # Refresh proxy auth `refresh-margin` seconds before each TOTP rollover.
 run_continuous() {
     log_message "Auth manager started"
+    # Spawn the probe fleet so `proxy top` and any other reader sees a
+    # continuously-updated $STATE_DIR. Probes are children of this
+    # process; the EXIT trap below kills them on shutdown.
+    start_probes
+    log_message "Probes started (${#PROBE_PIDS[@]} workers)"
+
+    trap 'log_message "Auth manager shutting down"; stop_probes; rm -f "$LOCK_FILE" "$PID_FILE"; exit 0' INT TERM HUP
+
     update_proxy_auth
-    if [ -z "$AUTH_TOTP_SECRET" ]; then
-        # Token mode: render once and idle. The token is rotated manually
-        # via `proxy token NEW`, which handles its own re-render+restart.
-        log_message "Static-token mode: no periodic refresh"
-        while [ ! -f "$STOPPED_FILE" ]; do
-            sleep 60 & wait $! 2>/dev/null
-        done
-    else
+
+    if [ -n "$AUTH_TOTP_SECRET" ]; then
         # TOTP mode: refresh just before each rollover.
         while [ ! -f "$STOPPED_FILE" ]; do
             local remain; remain=$(totp_remaining)
@@ -322,7 +325,27 @@ run_continuous() {
             [ -f "$STOPPED_FILE" ] && break
             update_proxy_auth
         done
+    elif [ -n "$AUTH_TOKEN_FETCH_CMD" ]; then
+        # Token-fetch mode: wake at AUTH_TOKEN_REFRESH_INTERVAL and call
+        # the user-defined fetch cmd. The endpoint is idempotent (returns
+        # the live token when still valid; issues a new one on expiry),
+        # so calling repeatedly is cheap and just rotates when needed.
+        log_message "Token-fetch mode: refreshing every ${AUTH_TOKEN_REFRESH_INTERVAL}s"
+        while [ ! -f "$STOPPED_FILE" ]; do
+            sleep "$AUTH_TOKEN_REFRESH_INTERVAL" & wait $! 2>/dev/null
+            [ -f "$STOPPED_FILE" ] && break
+            fetch_token >/dev/null 2>&1 || \
+                log_message "Token refresh failed (cookie expired? See 'proxy refresh-token' for details)"
+        done
+    else
+        # Static-token mode (no fetch cmd): manual rotation only via
+        # `proxy token NEW`. Idle until stopped.
+        log_message "Static-token mode: no periodic refresh (configure auth.token-fetch-cmd to automate)"
+        while [ ! -f "$STOPPED_FILE" ]; do
+            sleep 60 & wait $! 2>/dev/null
+        done
     fi
+    stop_probes
     log_message "Auth manager stopped"
     rm -f "$LOCK_FILE" "$PID_FILE"
 }
@@ -342,8 +365,12 @@ fetch_token() {
     fi
     log_message "Fetching new token via auth.token-fetch-cmd"
 
+    # Make the YAML-configured session cookie available to the user's
+    # fetch command as $PROXY_SESSION_COOKIE, so the daemon can run
+    # without depending on an interactive shell's exported env var.
     local out rc
-    out=$(bash -c "$AUTH_TOKEN_FETCH_CMD" 2>&1)
+    out=$(PROXY_SESSION_COOKIE="$AUTH_SESSION_COOKIE" \
+          bash -c "$AUTH_TOKEN_FETCH_CMD" 2>&1)
     rc=$?
     if (( rc != 0 )); then
         log_message "ERROR: token-fetch-cmd exited $rc"

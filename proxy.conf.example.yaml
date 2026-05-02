@@ -26,14 +26,29 @@ auth:
   totp-secret: ${PROXY_TOTP_SECRET}       # OPTIONAL: base32 TOTP seed (RFC 4648)
 
   # OPTIONAL: a shell command that prints a fresh access token to stdout.
-  # Used by `proxy refresh-token` to rotate the upstream credential
-  # without manual paste. Anything is allowed — typically a curl that
-  # presents some cached auth to your token-issuing API. Keep secrets
-  # out of this file by referencing env vars (envsubst is applied).
+  # When set, the manager daemon calls this every `token-refresh-interval`
+  # seconds (default 300) to keep the upstream credential current. Most
+  # token-issuing APIs are idempotent (return the live token until it
+  # expires; mint a new one on expiry), so calling repeatedly is cheap.
+  #
+  # The session cookie below is exposed to this command as the env var
+  # PROXY_SESSION_COOKIE — that way the daemon doesn't depend on your
+  # interactive shell's environment.
   #
   # Example (Cookie-jar from a browser-exported session):
   #   token-fetch-cmd: 'curl -sf -X POST -H "Cookie: session=${PROXY_SESSION_COOKIE}" https://api.example.com/token/generate | yq -p json -r .token'
   token-fetch-cmd:
+
+  # OPTIONAL: paste the value of your dashboard `session` cookie here.
+  # Use envsubst (e.g. ${PROXY_SESSION_COOKIE}) to keep it out of the
+  # file, or the literal value if you don't mind it in proxy.conf.yaml
+  # (the file is gitignored).
+  session-cookie:
+
+  # OPTIONAL: how often (seconds) the daemon refreshes the token in
+  # auto-fetch mode. Default 300 (5 min). Lowering only matters if your
+  # token TTL is short.
+  token-refresh-interval: 300
 
 # The upstream parent proxy this manager forwards to.
 upstream:

@@ -7,6 +7,11 @@
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 source "$SCRIPT_DIR/config.sh"
+# probes.sh provides the s_get/s_paused/sparkline state helpers that the
+# render code below uses to read what the daemon has harvested. We do
+# NOT call start_probes here — that's the manager's job. If the manager
+# isn't running, state files are stale or absent and rows show as "—".
+source "$SCRIPT_DIR/probes.sh"
 
 # ─── ANSI ─────────────────────────────────────────────────────────────────
 ESC=$'\033'
@@ -35,451 +40,20 @@ update_dims
 NEED_REPAINT=1
 trap update_dims WINCH
 
-# ─── State dir ────────────────────────────────────────────────────────────
-STATE_DIR=$(mktemp -d /tmp/proxy-top.XXXXXX)
-PROBE_PIDS=()
+# ─── Top-process state ────────────────────────────────────────────────────
+# STATE_DIR comes from config.sh — same path the daemon writes to.
+# (Was previously a per-run mktemp; that meant probe history reset every
+# time you opened top, and there was no harvesting while top was closed.)
 PAUSED=0
 SHOW_LOG=1
 SHOW_HELP=0
 RENDER_FRAME=0
 
-s_set() { printf '%s' "$2" > "$STATE_DIR/$1.tmp" && mv "$STATE_DIR/$1.tmp" "$STATE_DIR/$1"; }
-s_get() { [ -f "$STATE_DIR/$1" ] && cat "$STATE_DIR/$1" || printf '%s' "${2:-}"; }
-s_paused() { [ -f "$STATE_DIR/paused" ]; }
+# Top still maintains its own clock probe so the title-bar time updates
+# every second, independent of whatever cadence the daemon's probes run
+# at. That's the only "writer" thing top still does.
+top_probe_clock() { s_set clock "$(date +%H:%M:%S)"; }
 
-hist_push() {
-    local f="$STATE_DIR/$1.hist" v="$2" max="${3:-256}"
-    { [ -f "$f" ] && cat "$f"; echo "$v"; } | tail -n "$max" > "$f.tmp" && mv "$f.tmp" "$f"
-}
-
-# ─── Probes ───────────────────────────────────────────────────────────────
-probe_clock() { s_set clock "$(date +%H:%M:%S)"; }
-
-probe_container() {
-    local new_state container_id started
-    container_id=$(docker ps --filter "name=^${CONTAINER_NAME}$" --format '{{.ID}}' 2>/dev/null | head -1)
-    if [ -n "$container_id" ]; then
-        new_state="up"
-        started=$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER_NAME" 2>/dev/null)
-        if [ -n "$started" ]; then
-            local since
-            since=$(date -d "$started" +%s 2>/dev/null)
-            [ -n "$since" ] && s_set container_since "$since"
-        fi
-    else
-        new_state="down"
-    fi
-
-    # Disconnect alarm: arm a 60s window on transition out of "up". OSC 9/777
-    # fires a one-shot desktop notification (cmux/iTerm2/urxvt).
-    local prev; prev=$(s_get container '')
-    if [[ "$prev" == "up" && "$new_state" != "up" ]]; then
-        local until_us=$(( ${EPOCHREALTIME/./} + 60000000 ))
-        s_set alarm_until_us "$until_us"
-        rm -f "$STATE_DIR/muted"
-        {
-            printf '\033]9;Proxy container stopped\a'
-            printf '\033]777;notify;Proxy container stopped;%s is no longer running\a' "$CONTAINER_NAME"
-        } > /dev/tty 2>/dev/null
-    fi
-    s_set container "$new_state"
-}
-
-probe_auth_manager() {
-    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-        s_set auth_mgr "running:$(cat "$PID_FILE")"
-    else
-        s_set auth_mgr "stopped"
-    fi
-    # Track last successful auth refresh from log.
-    if [ -f "$LOG_FILE" ]; then
-        local line
-        line=$(grep "Auth refreshed" "$LOG_FILE" 2>/dev/null | tail -1)
-        if [ -n "$line" ]; then
-            local ts="${line:0:19}"
-            local epoch
-            epoch=$(date -d "$ts" +%s 2>/dev/null)
-            [ -n "$epoch" ] && s_set last_refresh_epoch "$epoch"
-        fi
-    fi
-}
-
-probe_upstream_tcp() {
-    if nc -zw2 "$UPSTREAM_HOST" "$UPSTREAM_PORT" 2>/dev/null; then
-        s_set upstream_tcp "ok"
-    else
-        s_set upstream_tcp "fail"
-    fi
-}
-
-probe_vpn() {
-    # Advisory only — proxy works without VPN for direct/external sites.
-    if command -v tailscale >/dev/null 2>&1; then
-        local exit_id
-        exit_id=$(sudo -n tailscale status --json 2>/dev/null \
-                  | yq -p json -r '.ExitNodeStatus.ID // ""' 2>/dev/null)
-        if [ -n "$exit_id" ]; then s_set vpn "up"; return; fi
-    fi
-    if ip route 2>/dev/null | grep -q ' dev tun'; then
-        s_set vpn "up"
-    else
-        s_set vpn "down"
-    fi
-}
-
-probe_cron() {
-    if crontab -l 2>/dev/null | grep -q "$CRON_TAG"; then
-        s_set cron "enabled"
-    else
-        s_set cron "disabled"
-    fi
-}
-
-probe_log() {
-    [ -f "$LOG_FILE" ] || { s_set log ""; return; }
-    tail -n 500 "$LOG_FILE" > "$STATE_DIR/log.tmp" && mv "$STATE_DIR/log.tmp" "$STATE_DIR/log"
-}
-
-# Static-config snapshot: how many entries are configured for each kind of
-# routing decision and when the corresponding file was last edited. Cheap.
-probe_routing() {
-    count_lines() {
-        [ -f "$1" ] || { echo 0; return; }
-        grep -vE '^[[:space:]]*(#|$)' "$1" 2>/dev/null | wc -l
-    }
-    file_age() {
-        [ -f "$1" ] || { echo "—"; return; }
-        local mt; mt=$(stat -c '%Y' "$1" 2>/dev/null)
-        [ -z "$mt" ] && { echo "—"; return; }
-        local age=$(( $(date +%s) - mt ))
-        if   (( age < 60 ));      then printf '%ds' "$age"
-        elif (( age < 3600 ));    then printf '%dm' $((age/60))
-        elif (( age < 86400 ));   then printf '%dh' $((age/3600))
-        elif (( age < 86400*30 ));then printf '%dd' $((age/86400))
-        else                           printf '%dmo' $((age/(86400*30)))
-        fi
-    }
-    s_set routing_bypass    "$(count_lines "$BYPASS_FILE")"
-    s_set routing_upstream  "$(count_lines "$DOMAINS_FILE")"
-    s_set routing_services  "$(count_lines "$PORTS_FILE")"
-    s_set routing_age_bypass    "$(file_age "$BYPASS_FILE")"
-    s_set routing_age_upstream  "$(file_age "$DOMAINS_FILE")"
-    s_set routing_age_services  "$(file_age "$PORTS_FILE")"
-}
-
-# Live access-log probe. Reads the squid container's /var/log/squid/access.log
-# via `docker exec`, computes:
-#   • a fresh per-minute request count, appended to a 1440-sample circular
-#     history (= 24h at one-minute resolution); sparkline downsamples that
-#     to whatever column width is available.
-#   • top destination hosts over the last 24 hours, split by hierarchy
-#     (DIRECT vs PARENT — i.e. bypass route vs upstream-proxy route).
-#   • a total request count across the 24h window.
-#
-# On the first invocation, the per-minute history is *backfilled* from the
-# log so the sparkline shows real history immediately rather than building
-# up from zero.
-probe_access() {
-    container_running_quick() {
-        docker ps --filter "name=^${CONTAINER_NAME}$" --format '{{.Names}}' 2>/dev/null \
-            | grep -q "^${CONTAINER_NAME}$"
-    }
-    if ! container_running_quick; then
-        s_set access_rate 0
-        s_set total_24h 0
-        s_set top_hosts ""
-        hist_push access_rate 0 1440
-        return
-    fi
-
-    local raw="$STATE_DIR/.access.raw"
-    local now; now=$(date +%s)
-    local cut_24h=$((now - 86400))
-
-    # Stream-filter the entire access.log down to the last 24 hours. Awk does
-    # the timestamp comparison on the wire so we don't materialize gigabytes.
-    docker exec "$CONTAINER_NAME" cat /var/log/squid/access.log 2>/dev/null \
-        | awk -v cut="$cut_24h" '$1 + 0 >= cut' > "$raw"
-
-    if [ ! -s "$raw" ]; then
-        s_set access_rate 0
-        s_set total_24h 0
-        s_set top_hosts ""
-        hist_push access_rate 0 1440
-        rm -f "$raw"
-        return
-    fi
-
-    # Current minute's request count — the freshest sparkline sample.
-    local rate
-    rate=$(awk -v cut=$((now - 60)) '$1 + 0 >= cut' "$raw" | wc -l)
-    s_set access_rate "$rate"
-
-    # First-run backfill: bin every entry into per-minute buckets relative to
-    # `now` so the sparkline starts populated with real 24h history.
-    if [ ! -f "$STATE_DIR/access_backfilled" ]; then
-        awk -v now="$now" '
-            BEGIN { for (i = 0; i < 1440; i++) bucket[i] = 0 }
-            {
-                age_min = int((now - $1) / 60)
-                if (age_min >= 1 && age_min < 1440) bucket[1439 - age_min]++
-            }
-            END {
-                # Emit 1439 historical buckets; the current minute is appended
-                # below by hist_push so this single render frame already shows
-                # a fully-populated 24h sparkline.
-                for (i = 0; i < 1439; i++) print bucket[i]
-            }
-        ' "$raw" > "$STATE_DIR/access_rate.hist"
-        echo "$rate" >> "$STATE_DIR/access_rate.hist"
-        touch "$STATE_DIR/access_backfilled"
-    else
-        hist_push access_rate "$rate" 1440
-    fi
-
-    # 24h total request count.
-    s_set total_24h "$(wc -l < "$raw")"
-
-    # Single awk pass that does two things:
-    #   1) Per-host: total / direct / parent / other counts → top_hosts (used
-    #      by the Traffic section).
-    #   2) Per-rule: every entry in bypass.txt / domains.txt / ports.txt gets
-    #      its own counter; every access-log hit increments the counter of
-    #      whichever rule it matched. This is what the Network section's
-    #      right column displays — the *rules themselves* with traffic
-    #      annotated, including zero-hit rules so the full list is visible.
-    #
-    # Squid dstdomain semantics: a leading dot matches the domain itself
-    # plus any subdomain; otherwise exact host match.
-    local hosts_out="$STATE_DIR/.hosts_unsorted"
-    local bx_rules_out="$STATE_DIR/.bx_rules"
-    local up_rules_out="$STATE_DIR/.up_rules"
-    local sv_rules_out="$STATE_DIR/.sv_rules"
-    awk -v bypass_file="$BYPASS_FILE" \
-        -v upstream_file="$DOMAINS_FILE" \
-        -v service_file="$PORTS_FILE" \
-        -v hosts_out="$hosts_out" \
-        -v bx_rules_out="$bx_rules_out" \
-        -v up_rules_out="$up_rules_out" \
-        -v sv_rules_out="$sv_rules_out" \
-        -v now_ts="$now" '
-        # load_list keeps both the matching keys (stripped of leading dot
-        # and trailing :port for matching efficiency) and the original
-        # rule string (for display + the per-rule output map).
-        function load_list(file, exact, wild, orig,    line, raw, key, k) {
-            k = 0
-            while ((getline line < file) > 0) {
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
-                if (line == "" || line ~ /^#/) continue
-                raw = line
-                sub(/:[0-9]+$/, "", line)
-                if (substr(line, 1, 1) == ".") {
-                    key = substr(line, 2)
-                    wild[key] = raw
-                } else {
-                    exact[line] = raw
-                }
-                orig[++k] = raw
-            }
-            close(file)
-        }
-        # rule_for returns the original rule string a host matches, or "".
-        function rule_for(host, exact, wild,    p) {
-            if (host in exact) return exact[host]
-            for (p in wild)
-                if (host == p || host ~ ("\\." p "$")) return wild[p]
-            return ""
-        }
-        BEGIN {
-            load_list(bypass_file,   bx_exact, bx_wild, bx_orig)
-            load_list(upstream_file, up_exact, up_wild, up_orig)
-            load_list(service_file,  sv_exact, sv_wild, sv_orig)
-        }
-        {
-            url = $7
-            sub(/[?#].*$/, "", url)
-            sub(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "", url)
-            sub(/\/.*$/, "", url)
-            sub(/:[0-9]+$/, "", url)
-
-            hier = $9
-            sub(/\/.*$/, "", hier)
-
-            count[url]++
-            if (hier ~ /PARENT/)      parent[url]++
-            else if (hier ~ /DIRECT/) direct[url]++
-            else                      other[url]++
-
-            # Per-host hourly buckets for the time-series sparkline.
-            # 60 buckets across 24h = 24 minutes per bucket. Bucket 59 is
-            # "right now"; bucket 0 is "24h ago".
-            age = now_ts - ($1 + 0)
-            if (age >= 0 && age < 86400) {
-                b = 59 - int(age * 60 / 86400)
-                if (b < 0) b = 0
-                if (b > 59) b = 59
-                hist[url SUBSEP b]++
-            }
-
-            r = rule_for(url, bx_exact, bx_wild); if (r != "") bx_hits[r]++
-            r = rule_for(url, up_exact, up_wild); if (r != "") up_hits[r]++
-            r = rule_for(url, sv_exact, sv_wild); if (r != "") sv_hits[r]++
-        }
-        END {
-            for (h in count) {
-                d = direct[h]+0; p = parent[h]+0; o = other[h]+0
-                # Build CSV of 60 bucket counts so the renderer can draw a
-                # time-series sparkline per host.
-                bs = ""
-                for (b = 0; b < 60; b++) {
-                    bs = bs (b == 0 ? "" : ",") (hist[h SUBSEP b]+0)
-                }
-                printf "%d\t%d\t%d\t%d\t%s\t%s\n", count[h], d, p, o, h, bs > hosts_out
-            }
-            # Iterate the original (configured) rule list so zero-hit rules
-            # are still emitted — the user wants to see their full ruleset.
-            for (i = 1; i in bx_orig; i++) {
-                r = bx_orig[i]; c = (r in bx_hits) ? bx_hits[r] : 0
-                printf "%d\t%s\n", c, r > bx_rules_out
-            }
-            for (i = 1; i in up_orig; i++) {
-                r = up_orig[i]; c = (r in up_hits) ? up_hits[r] : 0
-                printf "%d\t%s\n", c, r > up_rules_out
-            }
-            for (i = 1; i in sv_orig; i++) {
-                r = sv_orig[i]; c = (r in sv_hits) ? sv_hits[r] : 0
-                printf "%d\t%s\n", c, r > sv_rules_out
-            }
-        }
-    ' "$raw"
-
-    # Top hosts (for Traffic section).
-    sort -t$'\t' -k1,1 -rn "$hosts_out" | head -10 > "$STATE_DIR/top_hosts.tmp"
-    mv "$STATE_DIR/top_hosts.tmp" "$STATE_DIR/top_hosts"
-
-    # Per-rule: sort by hit count desc, keep top 20. Includes zero-hit rules
-    # so dormant configuration is still visible (just sorted to the bottom).
-    [ -f "$bx_rules_out" ] && sort -t$'\t' -k1,1 -rn "$bx_rules_out" | head -20 > "$STATE_DIR/rules_bypass"   || : > "$STATE_DIR/rules_bypass"
-    [ -f "$up_rules_out" ] && sort -t$'\t' -k1,1 -rn "$up_rules_out" | head -20 > "$STATE_DIR/rules_upstream" || : > "$STATE_DIR/rules_upstream"
-    [ -f "$sv_rules_out" ] && sort -t$'\t' -k1,1 -rn "$sv_rules_out" | head -20 > "$STATE_DIR/rules_service"  || : > "$STATE_DIR/rules_service"
-
-    rm -f "$raw" "$hosts_out" "$bx_rules_out" "$up_rules_out" "$sv_rules_out"
-}
-
-# Single coordinator: fires direct + upstream URL probes in parallel and
-# only appends to either history once both complete. Uses HEAD via the local
-# proxy and parses the curl `time_total` so the latency reflects what
-# applications experience.
-probe_urls() {
-    local direct_raw="$STATE_DIR/.url_direct.raw"
-    local up_raw="$STATE_DIR/.url_up.raw"
-    local prod_raw="$STATE_DIR/.url_prod.raw"
-    rm -f "$direct_raw" "$up_raw" "$prod_raw"
-
-    # -k (insecure) because corporate parent proxies often MITM TLS for
-    # upstream-routed traffic — we just want a reachability+latency probe,
-    # not a cert-validity check. Browsers handle the corporate CA via OS
-    # trust store; this script doesn't need to.
-    if [ -n "$TEST_DIRECT_URL" ]; then
-        ( curl -x "http://localhost:${LOCAL_PORT}" -k -I "$TEST_DIRECT_URL" \
-            --connect-timeout 4 -s -o /dev/null \
-            -w '%{http_code} %{time_total}\n' > "$direct_raw" 2>/dev/null ) &
-    fi
-    if [ -n "$TEST_UPSTREAM_URL" ]; then
-        ( curl -x "http://localhost:${LOCAL_PORT}" -k -I "$TEST_UPSTREAM_URL" \
-            --connect-timeout 4 -s -o /dev/null \
-            -w '%{http_code} %{time_total}\n' > "$up_raw" 2>/dev/null ) &
-    fi
-    if [ -n "$TEST_PRODUCTION_URL" ]; then
-        ( curl -x "http://localhost:${LOCAL_PORT}" -k -I "$TEST_PRODUCTION_URL" \
-            --connect-timeout 4 -s -o /dev/null \
-            -w '%{http_code} %{time_total}\n' > "$prod_raw" 2>/dev/null ) &
-    fi
-    wait
-
-    parse_url_result direct     "$direct_raw" "$TEST_DIRECT_URL"
-    parse_url_result upstream   "$up_raw"     "$TEST_UPSTREAM_URL"
-    parse_url_result production "$prod_raw"   "$TEST_PRODUCTION_URL"
-    rm -f "$direct_raw" "$up_raw" "$prod_raw"
-}
-
-# Convert a curl -w output line into ok:<ms>/fail/skip + history push.
-parse_url_result() {
-    local key="$1" file="$2" url="$3"
-    local statefile_val="${key}_url"
-    local hist_key="url_${key}"
-
-    if [ -z "$url" ]; then
-        s_set "$statefile_val" "skip"
-        return
-    fi
-    if [ ! -s "$file" ]; then
-        s_set "$statefile_val" "fail"
-        hist_push "$hist_key" 0
-        return
-    fi
-    local code time_s
-    read -r code time_s < "$file"
-    if [[ "$code" =~ ^(200|201|204|301|302|303|307|308)$ ]]; then
-        local ms
-        ms=$(awk -v t="$time_s" 'BEGIN{ printf "%.1f", t*1000 }')
-        s_set "$statefile_val" "ok:$ms:$code"
-        hist_push "$hist_key" "$ms"
-    else
-        s_set "$statefile_val" "fail:$code"
-        hist_push "$hist_key" 0
-    fi
-}
-
-probe_alarm() {
-    local until_us; until_us=$(s_get alarm_until_us '')
-    [ -z "$until_us" ] && return
-    local now_us=${EPOCHREALTIME/./}
-    if (( now_us < until_us )); then
-        [ -f "$STATE_DIR/muted" ] || printf '\a' > /dev/tty 2>/dev/null
-    else
-        rm -f "$STATE_DIR/alarm_until_us" "$STATE_DIR/muted"
-    fi
-}
-
-# ─── Probe loops ──────────────────────────────────────────────────────────
-probe_loop() {
-    local fn="$1" period="$2"
-    trap 'true' USR1
-    while true; do
-        s_paused || "$fn"
-        local now sleep_for
-        now=$(date +%s.%N)
-        sleep_for=$(awk -v n="$now" -v p="$period" \
-            'BEGIN{ s=(int(n/p)+1)*p - n; if (s<0.001) s+=p; printf "%.3f", s }')
-        sleep "$sleep_for" &
-        wait $! 2>/dev/null
-    done
-}
-
-start_probes() {
-    probe_loop probe_clock          1   & PROBE_PIDS+=($!)
-    probe_loop probe_container      1   & PROBE_PIDS+=($!)
-    probe_loop probe_auth_manager   1   & PROBE_PIDS+=($!)
-    probe_loop probe_log            1   & PROBE_PIDS+=($!)
-    probe_loop probe_urls           1   & PROBE_PIDS+=($!)
-    probe_loop probe_access        60   & PROBE_PIDS+=($!)
-    probe_loop probe_upstream_tcp   5   & PROBE_PIDS+=($!)
-    probe_loop probe_vpn            5   & PROBE_PIDS+=($!)
-    probe_loop probe_routing       30   & PROBE_PIDS+=($!)
-    probe_loop probe_cron          60   & PROBE_PIDS+=($!)
-    probe_loop probe_alarm          1   & PROBE_PIDS+=($!)
-}
-
-wake_probes() {
-    local pid; for pid in "${PROBE_PIDS[@]}"; do kill -USR1 "$pid" 2>/dev/null; done
-}
-
-stop_probes() {
-    local pid; for pid in "${PROBE_PIDS[@]}"; do kill "$pid" 2>/dev/null; done
-    wait 2>/dev/null
-    PROBE_PIDS=()
-}
 
 # ─── Box & layout helpers (identical structure to vpn top) ────────────────
 sw() {
@@ -714,8 +288,37 @@ build_auth_rows() {
         AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'TOTP refresh' "$(build_totp_bar)")")
         AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'TOTP secret' "${D}${#AUTH_TOTP_SECRET} chars$R")")
         AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Margin' "${D}${REFRESH_MARGIN}s pre-roll$R")")
+    elif [ -n "$AUTH_TOKEN_FETCH_CMD" ]; then
+        # Auto-fetch mode: show token expiry countdown + status.
+        AUTH_LEFT_ROWS+=("$(cell_kv $lw 'Token' "${D}${#AUTH_PASSWORD} chars$R")")
+        local expires_epoch token_status
+        expires_epoch=$(s_get token_expires_epoch '')
+        token_status=$(s_get token_status '')
+        AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Auth mode' "${FG_GRN}auto-refresh$R")")
+        if [ -n "$expires_epoch" ]; then
+            local diff=$(( expires_epoch - $(date +%s) ))
+            local color="$FG_GRN"
+            (( diff < 3600 ))   && color="$FG_RED"
+            (( diff < 86400 ))  && color="$FG_YEL"
+            (( diff <= 0 ))     && color="$FG_RED"
+            local countdown
+            if   (( diff <= 0 ));     then countdown="EXPIRED"
+            elif (( diff < 3600 ));   then countdown="$((diff / 60))m"
+            elif (( diff < 86400 ));  then countdown="$((diff / 3600))h $(( (diff % 3600) / 60))m"
+            else                           countdown="$((diff / 86400))d $(( (diff % 86400) / 3600))h"
+            fi
+            AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Token expires' "${color}in ${countdown}$R")")
+        else
+            AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Token expires' "$D—$R")")
+        fi
+        case "$token_status" in
+            ok)            AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Status' "$(sw ok valid)")") ;;
+            revoked)       AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Status' "$(sw fail revoked)")") ;;
+            fetch-failed)  AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Status' "${FG_YEL}cookie expired?$R")") ;;
+            *)             AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Status' "$D—$R")") ;;
+        esac
     else
-        # Token mode: no TOTP. The 'Static pwd' is the access token itself.
+        # Static-token mode (no auto-refresh, no TOTP). Manual rotation.
         AUTH_LEFT_ROWS+=("$(cell_kv $lw 'Token' "${D}${#AUTH_PASSWORD} chars$R")")
         AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Auth mode' "${FG_YEL}static token$R")")
         AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Refresh' "${D}manual via 'proxy token NEW'$R")")
@@ -840,8 +443,9 @@ build_probe_row() {
 # probes so widths line up vertically, but the right side shows the count
 # split (direct / parent / other) instead of a sparkline.
 build_top_host_row() {
-    local count=$1 direct=$2 parent=$3 other=$4 host=$5 buckets_csv=$6
-    local left_w=$7 spark_w=$8
+    local count=$1 direct=$2 parent=$3 other=$4 host=$5
+    local buckets_csv=$6 fail_csv=$7
+    local left_w=$8 spark_w=$9
 
     # Cap host length so it doesn't blow past left_w.
     local host_w=$((left_w - 14))
@@ -861,82 +465,102 @@ build_top_host_row() {
     local bar_w=$((spark_w - tally_v - 1))
     (( bar_w < 4 )) && bar_w=4
 
-    # Color the row by the dominant routing class. Colors match the per-list
-    # panels in the Network section so the same meaning carries across:
-    #   green = host's traffic went DIRECT (bypassed upstream)
-    #   cyan  = host's traffic went via the upstream PARENT proxy
-    #   red   = failures (HIER_NONE / 503 / etc.) dominate
-    local color="$D"
-    if (( direct > parent && direct > other )); then color="$FG_GRN"
-    elif (( parent > direct && parent > other )); then color="$FG_CYA"
-    elif (( other > 0 ));                        then color="$FG_RED"
+    # Row's "non-failure" color, used for buckets where success dominated.
+    # Buckets where failures dominated render red individually; buckets with
+    # no traffic render blank. Three distinct visual states.
+    local row_color="$D"
+    if (( direct > parent && direct > other )); then row_color="$FG_GRN"
+    elif (( parent > direct && parent > other )); then row_color="$FG_CYA"
+    elif (( other > 0 ));                          then row_color="$FG_RED"
     fi
 
-    # Time-series sparkline of this host's traffic over the last 24h. Uses
-    # the same downsampling+blank-zero logic as the global rate sparkline,
-    # so quiet hours render as actual blank space instead of misleading
-    # low-block walls. Buckets are 24min each (60 buckets across 24h).
-    local spark; spark=$(time_sparkline "$buckets_csv" "$bar_w")
+    # Time-series sparkline. Each char carries its own color escape so a
+    # row can be mostly green with a red stretch where the parent was
+    # 407-rejecting or the destination was unreachable.
+    local spark; spark=$(time_sparkline "$buckets_csv" "$fail_csv" "$bar_w" "$row_color")
 
-    printf '%s    %s%s%s %s' "$left" "$color" "$spark" "$R" "$tally"
+    printf '%s    %s %s' "$left" "$spark" "$tally"
 }
 
-# Render a time-series sparkline from a CSV of bucket counts. Same semantics
-# as sparkline() but operates on inline data instead of a hist file.
+# Render a time-series sparkline from CSVs of bucket counts: total + fail.
+# Each output character is independently colored:
+#   • blank space when total[bucket] == 0 (no probing/no traffic)
+#   • red when fail*2 >= total[bucket] (failures dominated this bucket)
+#   • row_color (green/cyan) otherwise (successful traffic)
+# That gives three visually-distinct states the user can instantly read:
+# nothing, red, success.
 time_sparkline() {
-    local csv=$1 target_w=$2
-    local IFS=','; local -a vals; vals=($csv); IFS=$' \t\n'
-    local n=${#vals[@]}
+    local total_csv=$1 fail_csv=$2 target_w=$3 row_color=$4
+    local IFS=','
+    local -a totals=($total_csv)
+    local -a fails=($fail_csv)
+    IFS=$' \t\n'
+    local n=${#totals[@]}
     [ "$n" -eq 0 ] && return
 
-    # Downsample if more buckets than target columns.
+    # Downsample both arrays in lock-step. Single awk pass keeps the
+    # totals and fails aligned per-bucket so the color decision stays
+    # accurate after compression.
     if (( n > target_w )); then
-        local ds; ds=$(printf '%s\n' "${vals[@]}" | awk -v w="$target_w" '
-            { v[NR] = $1 + 0 }
+        local merged ds
+        merged=$(paste -d, <(printf '%s\n' "${totals[@]}") <(printf '%s\n' "${fails[@]}"))
+        ds=$(printf '%s\n' "$merged" | awk -F, -v w="$target_w" '
+            { t[NR] = $1 + 0; f[NR] = $2 + 0 }
             END {
                 if (NR == 0) exit
                 for (i = 0; i < w; i++) {
                     s = int(i * NR / w) + 1
                     e = int((i+1) * NR / w)
                     if (e < s) e = s
-                    sum = 0; cnt = 0
-                    for (j = s; j <= e; j++) { sum += v[j]; cnt++ }
-                    printf "%d\n", (cnt > 0) ? int(sum/cnt) : 0
+                    tsum = 0; fsum = 0; cnt = 0
+                    for (j = s; j <= e; j++) { tsum += t[j]; fsum += f[j]; cnt++ }
+                    if (cnt < 1) cnt = 1
+                    printf "%d,%d\n", int(tsum/cnt), int(fsum/cnt)
                 }
             }')
-        IFS=$'\n'; vals=($ds); IFS=$' \t\n'
-        n=${#vals[@]}
+        totals=(); fails=()
+        local line
+        while IFS=',' read -r tval fval; do
+            totals+=("$tval"); fails+=("$fval")
+        done <<< "$ds"
+        n=${#totals[@]}
     fi
 
-    local min max v out="" any_nz=0
-    min=999999; max=0
-    for v in "${vals[@]}"; do
-        local i=${v%.*}; i=${i:-0}
-        (( i == 0 )) && continue
+    # Min/max over non-zero totals, for the height scale.
+    local min=999999 max=0 any_nz=0
+    local i
+    for ((i=0; i<n; i++)); do
+        local t=${totals[i]%.*}; t=${t:-0}
+        (( t == 0 )) && continue
         any_nz=1
-        (( i < min )) && min=$i
-        (( i > max )) && max=$i
+        (( t < min )) && min=$t
+        (( t > max )) && max=$t
     done
+
+    local out=""
     if (( any_nz == 0 )); then
-        # All buckets empty for this host — render blanks. The user should see
-        # nothing where there's nothing.
-        for v in "${vals[@]}"; do out+=" "; done
+        for ((i=0; i<n; i++)); do out+=" "; done
         printf '%s' "$out"; return
     fi
     local range=$((max - min))
     (( range == 0 )) && range=1
-    for v in "${vals[@]}"; do
-        local i=${v%.*}; i=${i:-0}
-        if (( i == 0 )); then
+
+    for ((i=0; i<n; i++)); do
+        local t=${totals[i]%.*}; t=${t:-0}
+        local f=${fails[i]%.*}; f=${f:-0}
+        if (( t == 0 )); then
             out+=" "
         else
-            local idx=$(( (i - min) * 6 / range ))
+            local idx=$(( (t - min) * 6 / range ))
             (( idx < 0 )) && idx=0; (( idx > 6 )) && idx=6
-            out+="${SPARK_CHARS[$idx]}"
+            local cell_color="$row_color"
+            # Failures dominate this bucket → red regardless of row's color.
+            (( f * 2 >= t )) && cell_color="$FG_RED"
+            out+="${cell_color}${SPARK_CHARS[$idx]}"
         fi
     done
+    out+="$R"
 
-    # Right-pad to target_w if downsampling produced fewer chars.
     local v_now; v_now=$(vlen "$out")
     if (( v_now < target_w )); then
         out=$(printf '%*s%s' $((target_w - v_now)) '' "$out")
@@ -1170,10 +794,10 @@ render() {
         move $row_y 1; printf '%s%s' "$(box_top 'Traffic' "$COLS")" "$CLR_EOL"; ((row_y++))
         move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$(build_rate_row "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"; ((row_y++))
         local i=0
-        while IFS=$'\t' read -r count direct parent other host buckets_csv; do
+        while IFS=$'\t' read -r count direct parent other host buckets_csv fail_csv; do
             (( i >= max_hosts )) && break
             move $row_y 1
-            printf '%s%s' "$(box_row "$COLS" "$(build_top_host_row "$count" "$direct" "$parent" "$other" "$host" "$buckets_csv" "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"
+            printf '%s%s' "$(box_row "$COLS" "$(build_top_host_row "$count" "$direct" "$parent" "$other" "$host" "$buckets_csv" "$fail_csv" "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"
             ((row_y++)); ((i++))
         done <<< "$top_hosts"
         move $row_y 1; printf '%s%s' "$(box_bot "$COLS")" "$CLR_EOL"; ((row_y++))
@@ -1267,9 +891,12 @@ run_managed() {
 }
 
 # ─── Cleanup ──────────────────────────────────────────────────────────────
+# Top no longer owns the state dir or probe lifecycle — those belong to
+# the manager daemon. We just restore terminal state on exit. The clock
+# probe top *does* spawn locally is a child of this shell and dies when
+# we do.
 cleanup() {
-    stop_probes
-    rm -rf "$STATE_DIR"
+    [ -n "${TOP_CLOCK_PID:-}" ] && kill "$TOP_CLOCK_PID" 2>/dev/null
     printf '%s%s%s' "$WRAP_ON" "$CUR_SHOW" "$ALT_OFF"
     stty echo 2>/dev/null
 }
@@ -1282,12 +909,24 @@ main() {
         echo "proxy top requires a TTY. Use 'proxy status' for one-shot output." >&2
         exit 1
     fi
+    if [ ! -d "$STATE_DIR" ]; then
+        echo "ERROR: $STATE_DIR doesn't exist — is the manager running?" >&2
+        echo "       Try: proxy up" >&2
+        exit 1
+    fi
 
     printf '%s%s%s%s' "$ALT_ON" "$CUR_HIDE" "$WRAP_OFF" "$CLR_SCR"
     stty -echo 2>/dev/null
 
-    start_probes
-    sleep 0.05
+    # Local clock probe — keeps the title bar's HH:MM:SS ticking even if
+    # the daemon's probe cadence is slower. (Daemon doesn't run a clock
+    # probe; the clock display is a top-only concern.)
+    ( while true; do top_probe_clock; sleep 1; done ) &
+    TOP_CLOCK_PID=$!
+
+    # Force an immediate refresh of the daemon's probes so the dashboard
+    # reflects "now" rather than waiting up to 60s for the next access
+    # scan.
     wake_probes
 
     while true; do
