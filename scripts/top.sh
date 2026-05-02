@@ -240,46 +240,66 @@ probe_access() {
     # 24h total request count.
     s_set total_24h "$(wc -l < "$raw")"
 
-    # Single awk pass: aggregate per-host counts + classify each host against
-    # bypass / upstream / service lists. Squid uses dstdomain semantics:
-    # a leading dot means "this domain or any subdomain"; otherwise exact host.
-    # Service classification is orthogonal to bypass/upstream (a host can be
-    # in services regardless of its routing decision).
-    local cls="$STATE_DIR/.access.classified"
+    # Single awk pass that does two things:
+    #   1) Per-host: total / direct / parent / other counts → top_hosts (used
+    #      by the Traffic section).
+    #   2) Per-rule: every entry in bypass.txt / domains.txt / ports.txt gets
+    #      its own counter; every access-log hit increments the counter of
+    #      whichever rule it matched. This is what the Network section's
+    #      right column displays — the *rules themselves* with traffic
+    #      annotated, including zero-hit rules so the full list is visible.
+    #
+    # Squid dstdomain semantics: a leading dot matches the domain itself
+    # plus any subdomain; otherwise exact host match.
+    local hosts_out="$STATE_DIR/.hosts_unsorted"
+    local bx_rules_out="$STATE_DIR/.bx_rules"
+    local up_rules_out="$STATE_DIR/.up_rules"
+    local sv_rules_out="$STATE_DIR/.sv_rules"
     awk -v bypass_file="$BYPASS_FILE" \
         -v upstream_file="$DOMAINS_FILE" \
-        -v service_file="$PORTS_FILE" '
-        function load_list(file, exact, wild,    line) {
+        -v service_file="$PORTS_FILE" \
+        -v hosts_out="$hosts_out" \
+        -v bx_rules_out="$bx_rules_out" \
+        -v up_rules_out="$up_rules_out" \
+        -v sv_rules_out="$sv_rules_out" '
+        # load_list keeps both the matching keys (stripped of leading dot
+        # and trailing :port for matching efficiency) and the original
+        # rule string (for display + the per-rule output map).
+        function load_list(file, exact, wild, orig,    line, raw, key, k) {
+            k = 0
             while ((getline line < file) > 0) {
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
                 if (line == "" || line ~ /^#/) continue
-                sub(/:[0-9]+$/, "", line)               # services: drop :port
+                raw = line
+                sub(/:[0-9]+$/, "", line)
                 if (substr(line, 1, 1) == ".") {
-                    sub(/^\./, "", line)
-                    wild[line] = 1
+                    key = substr(line, 2)
+                    wild[key] = raw
                 } else {
-                    exact[line] = 1
+                    exact[line] = raw
                 }
+                orig[++k] = raw
             }
             close(file)
         }
-        function in_list(host, exact, wild,    p) {
-            if (host in exact) return 1
+        # rule_for returns the original rule string a host matches, or "".
+        function rule_for(host, exact, wild,    p) {
+            if (host in exact) return exact[host]
             for (p in wild)
-                if (host == p || host ~ ("\\." p "$")) return 1
-            return 0
+                if (host == p || host ~ ("\\." p "$")) return wild[p]
+            return ""
         }
         BEGIN {
-            load_list(bypass_file,   bx_exact, bx_wild)
-            load_list(upstream_file, up_exact, up_wild)
-            load_list(service_file,  sv_exact, sv_wild)
+            load_list(bypass_file,   bx_exact, bx_wild, bx_orig)
+            load_list(upstream_file, up_exact, up_wild, up_orig)
+            load_list(service_file,  sv_exact, sv_wild, sv_orig)
         }
         {
             url = $7
             sub(/[?#].*$/, "", url)
-            sub(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "", url)   # strip scheme
-            sub(/\/.*$/, "", url)                           # strip path
-            sub(/:[0-9]+$/, "", url)                        # strip port
+            sub(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "", url)
+            sub(/\/.*$/, "", url)
+            sub(/:[0-9]+$/, "", url)
 
             hier = $9
             sub(/\/.*$/, "", hier)
@@ -288,42 +308,44 @@ probe_access() {
             if (hier ~ /PARENT/)      parent[url]++
             else if (hier ~ /DIRECT/) direct[url]++
             else                      other[url]++
+
+            r = rule_for(url, bx_exact, bx_wild); if (r != "") bx_hits[r]++
+            r = rule_for(url, up_exact, up_wild); if (r != "") up_hits[r]++
+            r = rule_for(url, sv_exact, sv_wild); if (r != "") sv_hits[r]++
         }
         END {
             for (h in count) {
-                # Routing class: bypass takes precedence (always_direct allow
-                # bypass), then upstream (never_direct allow upstream !bypass),
-                # else default (always_direct allow !upstream).
-                if      (in_list(h, bx_exact, bx_wild)) route = "bypass"
-                else if (in_list(h, up_exact, up_wild)) route = "upstream"
-                else                                    route = "default"
-                in_svc = in_list(h, sv_exact, sv_wild) ? "1" : "0"
                 d = direct[h]+0; p = parent[h]+0; o = other[h]+0
-                printf "%s\t%s\t%d\t%d\t%d\t%d\t%s\n", \
-                    route, in_svc, count[h], d, p, o, h
+                printf "%d\t%d\t%d\t%d\t%s\n", count[h], d, p, o, h > hosts_out
+            }
+            # Iterate the original (configured) rule list so zero-hit rules
+            # are still emitted — the user wants to see their full ruleset.
+            for (i = 1; i in bx_orig; i++) {
+                r = bx_orig[i]; c = (r in bx_hits) ? bx_hits[r] : 0
+                printf "%d\t%s\n", c, r > bx_rules_out
+            }
+            for (i = 1; i in up_orig; i++) {
+                r = up_orig[i]; c = (r in up_hits) ? up_hits[r] : 0
+                printf "%d\t%s\n", c, r > up_rules_out
+            }
+            for (i = 1; i in sv_orig; i++) {
+                r = sv_orig[i]; c = (r in sv_hits) ? sv_hits[r] : 0
+                printf "%d\t%s\n", c, r > sv_rules_out
             }
         }
-    ' "$raw" > "$cls"
+    ' "$raw"
 
-    # Single sort produces the canonical order; per-category lists are slices.
-    sort -t$'\t' -k3,3 -rn "$cls" > "$cls.sorted"
-
-    # Existing all-hosts top — strip the leading route+svc columns.
-    awk -F'\t' '{print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
-        | head -10 > "$STATE_DIR/top_hosts.tmp"
+    # Top hosts (for Traffic section).
+    sort -t$'\t' -k1,1 -rn "$hosts_out" | head -10 > "$STATE_DIR/top_hosts.tmp"
     mv "$STATE_DIR/top_hosts.tmp" "$STATE_DIR/top_hosts"
 
-    # Per-category top-20 lists. Each line: count\tdirect\tparent\tother\thost
-    awk -F'\t' '$1 == "bypass"   {print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
-        | head -20 > "$STATE_DIR/top_bypass"
-    awk -F'\t' '$1 == "upstream" {print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
-        | head -20 > "$STATE_DIR/top_upstream"
-    awk -F'\t' '$2 == "1"        {print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
-        | head -20 > "$STATE_DIR/top_service"
-    awk -F'\t' '$1 == "default"  {print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
-        | head -20 > "$STATE_DIR/top_default"
+    # Per-rule: sort by hit count desc, keep top 20. Includes zero-hit rules
+    # so dormant configuration is still visible (just sorted to the bottom).
+    [ -f "$bx_rules_out" ] && sort -t$'\t' -k1,1 -rn "$bx_rules_out" | head -20 > "$STATE_DIR/rules_bypass"   || : > "$STATE_DIR/rules_bypass"
+    [ -f "$up_rules_out" ] && sort -t$'\t' -k1,1 -rn "$up_rules_out" | head -20 > "$STATE_DIR/rules_upstream" || : > "$STATE_DIR/rules_upstream"
+    [ -f "$sv_rules_out" ] && sort -t$'\t' -k1,1 -rn "$sv_rules_out" | head -20 > "$STATE_DIR/rules_service"  || : > "$STATE_DIR/rules_service"
 
-    rm -f "$raw" "$cls" "$cls.sorted"
+    rm -f "$raw" "$hosts_out" "$bx_rules_out" "$up_rules_out" "$sv_rules_out"
 }
 
 # Single coordinator: fires direct + upstream URL probes in parallel and
@@ -369,7 +391,7 @@ parse_url_result() {
     fi
     local code time_s
     read -r code time_s < "$file"
-    if [[ "$code" =~ ^(200|301|302|307|308)$ ]]; then
+    if [[ "$code" =~ ^(200|201|204|301|302|303|307|308)$ ]]; then
         local ms
         ms=$(awk -v t="$time_s" 'BEGIN{ printf "%.1f", t*1000 }')
         s_set "$statefile_val" "ok:$ms:$code"
@@ -664,17 +686,19 @@ build_network_rows() {
     NET_ROWS+=("$(cell_kv $lw '' "${D}→ usage breakdown on the right$R")")
 }
 
-# Right side of the Network box: stacked per-category panels, each showing
-# the top 5 hosts hit in the last 24h that match that list's entries.
-# Color of header + count matches the per-category color in the left summary
+# Right side of the Network box: stacked per-category panels showing the
+# RULES (entries from bypass.txt / domains.txt / ports.txt) themselves,
+# with each rule's 24h hit-count annotated. Sorted by hit count desc;
+# zero-hit rules still appear (dimmed) so the full rule list is visible.
+# Color of header matches the per-category color in the left summary
 # (green/cyan/magenta for bypass/upstream/service).
 build_network_right_rows() {
     NET_RIGHT_ROWS=()
 
     _add_panel() {
-        local title="$1" color="$2" file="$3" list_count="$4" last_age="$5"
-        local hits_file="$STATE_DIR/$file"
-        # Header: "Bypass  ·  12 entries          (last edit 2d ago)"
+        local title="$1" color="$2" rules_file="$3" list_count="$4" last_age="$5"
+        local file="$STATE_DIR/$rules_file"
+        # Header: "Bypass  ·  12 entries          (edited 2d ago)"
         local age_tag=""
         [ -n "$last_age" ] && [ "$last_age" != "—" ] && age_tag="   ${D}(edited ${last_age} ago)$R"
         local noun="entries"
@@ -682,26 +706,30 @@ build_network_right_rows() {
         NET_RIGHT_ROWS+=("$(printf '%s%s%s %s· %s %s%s%s' \
             "$B$color" "$title" "$R" "$D" "$list_count" "$noun" "$R" "$age_tag")")
 
-        if [ ! -f "$hits_file" ] || [ ! -s "$hits_file" ]; then
-            NET_RIGHT_ROWS+=("   ${D}(no traffic in 24h)$R")
+        if [ ! -f "$file" ] || [ ! -s "$file" ]; then
+            NET_RIGHT_ROWS+=("   ${D}(empty list)$R")
             NET_RIGHT_ROWS+=("")
             return
         fi
         local n=0
-        while IFS=$'\t' read -r count direct parent other host; do
-            (( n >= 5 )) && break
-            # Truncate long hostnames to keep the column tidy.
-            local h="$host"
-            [ "${#h}" -gt 36 ] && h="${h:0:35}…"
-            NET_RIGHT_ROWS+=("$(printf '  %s%6s%s  %s' "$color" "$count" "$R" "$h")")
+        while IFS=$'\t' read -r count rule; do
+            (( n >= 20 )) && break
+            local r="$rule"
+            [ "${#r}" -gt 38 ] && r="${r:0:37}…"
+            # Zero-hit rules dim out so active ones pop visually.
+            if [ "$count" = "0" ]; then
+                NET_RIGHT_ROWS+=("$(printf '  %s%6s  %s%s' "$D" "$count" "$r" "$R")")
+            else
+                NET_RIGHT_ROWS+=("$(printf '  %s%6s%s  %s' "$color" "$count" "$R" "$r")")
+            fi
             ((n++))
-        done < "$hits_file"
+        done < "$file"
         NET_RIGHT_ROWS+=("")    # spacer between panels
     }
 
-    _add_panel "Bypass"   "$FG_GRN" top_bypass   "$(s_get routing_bypass   0)" "$(s_get routing_age_bypass   '—')"
-    _add_panel "Upstream" "$FG_CYA" top_upstream "$(s_get routing_upstream 0)" "$(s_get routing_age_upstream '—')"
-    _add_panel "Services" "$FG_MAG" top_service  "$(s_get routing_services 0)" "$(s_get routing_age_services '—')"
+    _add_panel "Bypass"   "$FG_GRN" rules_bypass   "$(s_get routing_bypass   0)" "$(s_get routing_age_bypass   '—')"
+    _add_panel "Upstream" "$FG_CYA" rules_upstream "$(s_get routing_upstream 0)" "$(s_get routing_age_upstream '—')"
+    _add_panel "Services" "$FG_MAG" rules_service  "$(s_get routing_services 0)" "$(s_get routing_age_services '—')"
 
     unset -f _add_panel
 }
