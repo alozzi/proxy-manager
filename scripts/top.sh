@@ -240,8 +240,40 @@ probe_access() {
     # 24h total request count.
     s_set total_24h "$(wc -l < "$raw")"
 
-    # Top destination hosts across the full 24h window.
-    awk '
+    # Single awk pass: aggregate per-host counts + classify each host against
+    # bypass / upstream / service lists. Squid uses dstdomain semantics:
+    # a leading dot means "this domain or any subdomain"; otherwise exact host.
+    # Service classification is orthogonal to bypass/upstream (a host can be
+    # in services regardless of its routing decision).
+    local cls="$STATE_DIR/.access.classified"
+    awk -v bypass_file="$BYPASS_FILE" \
+        -v upstream_file="$DOMAINS_FILE" \
+        -v service_file="$PORTS_FILE" '
+        function load_list(file, exact, wild,    line) {
+            while ((getline line < file) > 0) {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (line == "" || line ~ /^#/) continue
+                sub(/:[0-9]+$/, "", line)               # services: drop :port
+                if (substr(line, 1, 1) == ".") {
+                    sub(/^\./, "", line)
+                    wild[line] = 1
+                } else {
+                    exact[line] = 1
+                }
+            }
+            close(file)
+        }
+        function in_list(host, exact, wild,    p) {
+            if (host in exact) return 1
+            for (p in wild)
+                if (host == p || host ~ ("\\." p "$")) return 1
+            return 0
+        }
+        BEGIN {
+            load_list(bypass_file,   bx_exact, bx_wild)
+            load_list(upstream_file, up_exact, up_wild)
+            load_list(service_file,  sv_exact, sv_wild)
+        }
         {
             url = $7
             sub(/[?#].*$/, "", url)
@@ -259,15 +291,39 @@ probe_access() {
         }
         END {
             for (h in count) {
-                d = direct[h] + 0
-                p = parent[h] + 0
-                o = other[h]  + 0
-                printf "%d\t%d\t%d\t%d\t%s\n", count[h], d, p, o, h
+                # Routing class: bypass takes precedence (always_direct allow
+                # bypass), then upstream (never_direct allow upstream !bypass),
+                # else default (always_direct allow !upstream).
+                if      (in_list(h, bx_exact, bx_wild)) route = "bypass"
+                else if (in_list(h, up_exact, up_wild)) route = "upstream"
+                else                                    route = "default"
+                in_svc = in_list(h, sv_exact, sv_wild) ? "1" : "0"
+                d = direct[h]+0; p = parent[h]+0; o = other[h]+0
+                printf "%s\t%s\t%d\t%d\t%d\t%d\t%s\n", \
+                    route, in_svc, count[h], d, p, o, h
             }
         }
-    ' "$raw" | sort -rn | head -10 > "$STATE_DIR/top_hosts.tmp"
+    ' "$raw" > "$cls"
+
+    # Single sort produces the canonical order; per-category lists are slices.
+    sort -t$'\t' -k3,3 -rn "$cls" > "$cls.sorted"
+
+    # Existing all-hosts top — strip the leading route+svc columns.
+    awk -F'\t' '{print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
+        | head -10 > "$STATE_DIR/top_hosts.tmp"
     mv "$STATE_DIR/top_hosts.tmp" "$STATE_DIR/top_hosts"
-    rm -f "$raw"
+
+    # Per-category top-20 lists. Each line: count\tdirect\tparent\tother\thost
+    awk -F'\t' '$1 == "bypass"   {print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
+        | head -20 > "$STATE_DIR/top_bypass"
+    awk -F'\t' '$1 == "upstream" {print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
+        | head -20 > "$STATE_DIR/top_upstream"
+    awk -F'\t' '$2 == "1"        {print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
+        | head -20 > "$STATE_DIR/top_service"
+    awk -F'\t' '$1 == "default"  {print $3"\t"$4"\t"$5"\t"$6"\t"$7}' "$cls.sorted" \
+        | head -20 > "$STATE_DIR/top_default"
+
+    rm -f "$raw" "$cls" "$cls.sorted"
 }
 
 # Single coordinator: fires direct + upstream URL probes in parallel and
@@ -579,15 +635,17 @@ build_auth_rows() {
 }
 
 build_network_rows() {
-    local lw=18
+    local lw=14
     local upstream_tcp vpn
     upstream_tcp=$(s_get upstream_tcp 'unknown')
     vpn=$(s_get vpn 'unknown')
 
     NET_ROWS=()
     case "$upstream_tcp" in
-        ok)   NET_ROWS+=("$(cell_kv $lw 'Upstream' "$(sw ok Reachable)   ${D}${UPSTREAM_HOST}:${UPSTREAM_PORT}$R")") ;;
-        fail) NET_ROWS+=("$(cell_kv $lw 'Upstream' "$(sw fail Unreachable) ${D}${UPSTREAM_HOST}:${UPSTREAM_PORT}$R")") ;;
+        ok)   NET_ROWS+=("$(cell_kv $lw 'Upstream' "$(sw ok Reachable)")")
+              NET_ROWS+=("$(cell_kv $lw '' "${D}${UPSTREAM_HOST}:${UPSTREAM_PORT}$R")") ;;
+        fail) NET_ROWS+=("$(cell_kv $lw 'Upstream' "$(sw fail Unreachable)")")
+              NET_ROWS+=("$(cell_kv $lw '' "${D}${UPSTREAM_HOST}:${UPSTREAM_PORT}$R")") ;;
         *)    NET_ROWS+=("$(cell_kv $lw 'Upstream' "$D—$R")") ;;
     esac
     case "$vpn" in
@@ -595,24 +653,57 @@ build_network_rows() {
         down) NET_ROWS+=("$(cell_kv $lw 'VPN' "${FG_YEL}● Not connected$R   ${D}(advisory)$R")") ;;
         *)    NET_ROWS+=("$(cell_kv $lw 'VPN' "$D—$R")") ;;
     esac
-    # Routing config snapshot — counts + the freshest list's age.
-    local rb ru rs ab au as freshest
+    NET_ROWS+=("")
+    # Compact summary pointing at the right-column detail.
+    local rb ru rs
     rb=$(s_get routing_bypass   '0')
     ru=$(s_get routing_upstream '0')
     rs=$(s_get routing_services '0')
-    ab=$(s_get routing_age_bypass   '—')
-    au=$(s_get routing_age_upstream '—')
-    as=$(s_get routing_age_services '—')
-    # Pick the most recently edited list as the "Last edit" indicator.
-    freshest=""
-    for pair in "bypass:$ab" "routes:$au" "services:$as"; do
-        local t="${pair#*:}"; [[ "$t" == "—" ]] && continue
-        freshest="${pair%%:*} $t ago"
-        break
-    done
-    NET_ROWS+=("$(cell_kv $lw 'Routing' \
-        "${FG_GRN}$rb$R ${D}bypass$R · ${FG_CYA}$ru$R ${D}upstream$R · ${FG_MAG}$rs$R ${D}services$R")")
-    [ -n "$freshest" ] && NET_ROWS+=("$(cell_kv $lw 'Last edit' "${D}$freshest$R")")
+    NET_ROWS+=("$(cell_kv $lw 'Lists' \
+        "${FG_GRN}$rb$R bypass · ${FG_CYA}$ru$R upstream · ${FG_MAG}$rs$R services")")
+    NET_ROWS+=("$(cell_kv $lw '' "${D}→ usage breakdown on the right$R")")
+}
+
+# Right side of the Network box: stacked per-category panels, each showing
+# the top 5 hosts hit in the last 24h that match that list's entries.
+# Color of header + count matches the per-category color in the left summary
+# (green/cyan/magenta for bypass/upstream/service).
+build_network_right_rows() {
+    NET_RIGHT_ROWS=()
+
+    _add_panel() {
+        local title="$1" color="$2" file="$3" list_count="$4" last_age="$5"
+        local hits_file="$STATE_DIR/$file"
+        # Header: "Bypass  ·  12 entries          (last edit 2d ago)"
+        local age_tag=""
+        [ -n "$last_age" ] && [ "$last_age" != "—" ] && age_tag="   ${D}(edited ${last_age} ago)$R"
+        local noun="entries"
+        [ "$list_count" = "1" ] && noun="entry"
+        NET_RIGHT_ROWS+=("$(printf '%s%s%s %s· %s %s%s%s' \
+            "$B$color" "$title" "$R" "$D" "$list_count" "$noun" "$R" "$age_tag")")
+
+        if [ ! -f "$hits_file" ] || [ ! -s "$hits_file" ]; then
+            NET_RIGHT_ROWS+=("   ${D}(no traffic in 24h)$R")
+            NET_RIGHT_ROWS+=("")
+            return
+        fi
+        local n=0
+        while IFS=$'\t' read -r count direct parent other host; do
+            (( n >= 5 )) && break
+            # Truncate long hostnames to keep the column tidy.
+            local h="$host"
+            [ "${#h}" -gt 36 ] && h="${h:0:35}…"
+            NET_RIGHT_ROWS+=("$(printf '  %s%6s%s  %s' "$color" "$count" "$R" "$h")")
+            ((n++))
+        done < "$hits_file"
+        NET_RIGHT_ROWS+=("")    # spacer between panels
+    }
+
+    _add_panel "Bypass"   "$FG_GRN" top_bypass   "$(s_get routing_bypass   0)" "$(s_get routing_age_bypass   '—')"
+    _add_panel "Upstream" "$FG_CYA" top_upstream "$(s_get routing_upstream 0)" "$(s_get routing_age_upstream '—')"
+    _add_panel "Services" "$FG_MAG" top_service  "$(s_get routing_services 0)" "$(s_get routing_age_services '—')"
+
+    unset -f _add_panel
 }
 
 build_probe_row() {
@@ -768,6 +859,7 @@ render() {
     build_service_rows
     build_auth_rows
     build_network_rows
+    build_network_right_rows
 
     # Disconnect-alarm banner.
     local alarm_lbl=""
@@ -804,7 +896,16 @@ render() {
     else
         top_n=$(( serv_n + auth_n + 1 ))
     fi
-    local hdr_h=2 top_h=$((top_n + 2)) net_h=$((${#NET_ROWS[@]} + 2)) probes_h=4
+    # Network section height = max(left_rows, right_rows) when two-column,
+    # else stacked. Right column has per-category panels which dominate.
+    local net_left=${#NET_ROWS[@]} net_right=${#NET_RIGHT_ROWS[@]}
+    local net_n
+    if (( two_col == 1 )); then
+        net_n=$(( net_left > net_right ? net_left : net_right ))
+    else
+        net_n=$(( net_left + 1 + net_right ))
+    fi
+    local hdr_h=2 top_h=$((top_n + 2)) net_h=$((net_n + 2)) probes_h=4
     local keybar_h=1
     local log_h=$((LINES - hdr_h - top_h - net_h - probes_h - keybar_h))
     (( log_h < 3 )) && log_h=3
@@ -841,9 +942,30 @@ render() {
         move $row_y 1; printf '%s%s' "$(box_bot "$COLS")" "$CLR_EOL"; ((row_y++))
     fi
 
-    # 3. Network (full width)
+    # 3. Network (full width box; internally two-column when wide enough)
     move $row_y 1; printf '%s%s' "$(box_top 'Network' "$COLS")" "$CLR_EOL"; ((row_y++))
-    for r in "${NET_ROWS[@]}"; do move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$r")" "$CLR_EOL"; ((row_y++)); done
+    if (( two_col == 1 )); then
+        local inner=$((COLS - 4))
+        local lhalf=$(( (inner - 3) / 2 ))   # 3 = " │ "
+        local rhalf=$(( inner - lhalf - 3 ))
+        local i
+        for ((i=0; i<net_n; i++)); do
+            local lrow="${NET_ROWS[i]:-}"
+            local rrow="${NET_RIGHT_ROWS[i]:-}"
+            local lv; lv=$(vlen "$lrow")
+            (( lv > lhalf )) && lrow=$(trunc_v "$lhalf" "$lrow")
+            local rv; rv=$(vlen "$rrow")
+            (( rv > rhalf )) && rrow=$(trunc_v "$rhalf" "$rrow")
+            local combined; combined=$(printf '%s %s│%s %s' \
+                "$(pad_r "$lhalf" "$lrow")" "$D" "$R" "$rrow")
+            move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$combined")" "$CLR_EOL"
+            ((row_y++))
+        done
+    else
+        for r in "${NET_ROWS[@]}";       do move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$r")" "$CLR_EOL"; ((row_y++)); done
+        move $row_y 1; printf '%s%s%s' "$D├$(hr $((COLS - 2)))┤$R" "" "$CLR_EOL"; ((row_y++))
+        for r in "${NET_RIGHT_ROWS[@]}"; do move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$r")" "$CLR_EOL"; ((row_y++)); done
+    fi
     move $row_y 1; printf '%s%s' "$(box_bot "$COLS")" "$CLR_EOL"; ((row_y++))
 
     # 4. Probes (full width, sparklines aligned with right column above)
