@@ -236,13 +236,30 @@ probe_access() {
             sub(/\/.*$/, "", url)
             sub(/:[0-9]+$/, "", url)
 
+            # Field 4 is "cache_action/status_code" e.g. TCP_TUNNEL/200 or
+            # TCP_TUNNEL/407 or TCP_DENIED/403. Strip the cache_action and
+            # treat anything >= 400 as a failure regardless of hierarchy
+            # (FIRSTUP_PARENT/407 is auth rejected by upstream — even though
+            # the route was "parent", the request did NOT succeed).
+            status = $4
+            sub(/^[^\/]*\//, "", status)
+            status_n = status + 0
+
             hier = $9
             sub(/\/.*$/, "", hier)
 
+            is_failure = (status_n >= 400) || (hier ~ /HIER_NONE/)
+
             count[url]++
-            if (hier ~ /PARENT/)      parent[url]++
-            else if (hier ~ /DIRECT/) direct[url]++
-            else                      other[url]++
+            if (is_failure) {
+                other[url]++
+            } else if (hier ~ /PARENT/) {
+                parent[url]++
+            } else if (hier ~ /DIRECT/) {
+                direct[url]++
+            } else {
+                other[url]++
+            }
 
             age = now_ts - ($1 + 0)
             if (age >= 0 && age < 86400) {
@@ -250,10 +267,7 @@ probe_access() {
                 if (b < 0) b = 0
                 if (b > 59) b = 59
                 hist[url SUBSEP b]++
-                # Track failures per bucket so the renderer can color
-                # those buckets red and distinguish them from successful
-                # traffic / blank "no data" buckets.
-                if (hier !~ /DIRECT/ && hier !~ /PARENT/) {
+                if (is_failure) {
                     fail_hist[url SUBSEP b]++
                 }
             }
