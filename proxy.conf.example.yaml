@@ -25,14 +25,19 @@ local:
   port: 3128
 
 # Test endpoints used by `proxy test` and `proxy top` probes.
-#   direct-url   — should resolve & return 200 even without the upstream proxy
-#                  (sanity check that local Squid is up).
-#   upstream-url — a URL that only resolves through the upstream proxy
-#                  (validates auth + upstream reachability). Leave blank to
-#                  skip this probe.
+#   direct-url     — should resolve & return 200 even without the upstream
+#                    proxy (sanity check that local Squid is up).
+#   upstream-url   — a URL that exercises the upstream-proxy code path
+#                    (validates auth + upstream reachability). Often this
+#                    is an "internal but reachable direct via VPN" host.
+#   production-url — a real production endpoint that's only reachable
+#                    *through* the upstream proxy (matches a domain in
+#                    your routes list). End-to-end check.
+# Leave any blank to skip the corresponding probe.
 test:
-  direct-url: https://www.google.com
+  direct-url:     https://www.google.com
   upstream-url:
+  production-url:
 
 # Timing
 timing:

@@ -355,7 +355,8 @@ probe_access() {
 probe_urls() {
     local direct_raw="$STATE_DIR/.url_direct.raw"
     local up_raw="$STATE_DIR/.url_up.raw"
-    rm -f "$direct_raw" "$up_raw"
+    local prod_raw="$STATE_DIR/.url_prod.raw"
+    rm -f "$direct_raw" "$up_raw" "$prod_raw"
 
     if [ -n "$TEST_DIRECT_URL" ]; then
         ( curl -x "http://localhost:${LOCAL_PORT}" -I "$TEST_DIRECT_URL" \
@@ -367,11 +368,17 @@ probe_urls() {
             --connect-timeout 4 -s -o /dev/null \
             -w '%{http_code} %{time_total}\n' > "$up_raw" 2>/dev/null ) &
     fi
+    if [ -n "$TEST_PRODUCTION_URL" ]; then
+        ( curl -x "http://localhost:${LOCAL_PORT}" -I "$TEST_PRODUCTION_URL" \
+            --connect-timeout 4 -s -o /dev/null \
+            -w '%{http_code} %{time_total}\n' > "$prod_raw" 2>/dev/null ) &
+    fi
     wait
 
-    parse_url_result direct "$direct_raw" "$TEST_DIRECT_URL"
-    parse_url_result upstream "$up_raw" "$TEST_UPSTREAM_URL"
-    rm -f "$direct_raw" "$up_raw"
+    parse_url_result direct     "$direct_raw" "$TEST_DIRECT_URL"
+    parse_url_result upstream   "$up_raw"     "$TEST_UPSTREAM_URL"
+    parse_url_result production "$prod_raw"   "$TEST_PRODUCTION_URL"
+    rm -f "$direct_raw" "$up_raw" "$prod_raw"
 }
 
 # Convert a curl -w output line into ok:<ms>/fail/skip + history push.
@@ -949,7 +956,7 @@ render() {
     else
         net_n=$(( net_left + 1 + net_right ))
     fi
-    local hdr_h=2 top_h=$((top_n + 2)) net_h=$((net_n + 2)) probes_h=4
+    local hdr_h=2 top_h=$((top_n + 2)) net_h=$((net_n + 2)) probes_h=5
     local keybar_h=1
     local log_h=$((LINES - hdr_h - top_h - net_h - probes_h - keybar_h))
     (( log_h < 3 )) && log_h=3
@@ -1033,8 +1040,8 @@ render() {
     move $row_y 1; printf '%s%s' "$(box_bot "$COLS")" "$CLR_EOL"; ((row_y++))
 
     # 4. Probes (full width, sparklines aligned with right column above)
-    local du uu
-    du=$(s_get direct_url '—'); uu=$(s_get upstream_url '—')
+    local du uu pu
+    du=$(s_get direct_url '—'); uu=$(s_get upstream_url '—'); pu=$(s_get production_url '—')
     local probe_left_w probe_spark_w
     if (( two_col == 1 )); then
         probe_left_w=$((left_w - 4))
@@ -1046,8 +1053,9 @@ render() {
     (( probe_spark_w < 8 )) && probe_spark_w=8
 
     move $row_y 1; printf '%s%s' "$(box_top 'Probes' "$COLS")" "$CLR_EOL"; ((row_y++))
-    move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$(build_probe_row 'direct'   "$du" url_direct   "$TEST_DIRECT_URL"   "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"; ((row_y++))
-    move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$(build_probe_row 'upstream' "$uu" url_upstream "${TEST_UPSTREAM_URL:-(not set)}" "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"; ((row_y++))
+    move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$(build_probe_row 'direct'     "$du" url_direct     "$TEST_DIRECT_URL"   "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"; ((row_y++))
+    move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$(build_probe_row 'upstream'   "$uu" url_upstream   "${TEST_UPSTREAM_URL:-(not set)}"   "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"; ((row_y++))
+    move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$(build_probe_row 'production' "$pu" url_production "${TEST_PRODUCTION_URL:-(not set)}" "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"; ((row_y++))
     move $row_y 1; printf '%s%s' "$(box_bot "$COLS")" "$CLR_EOL"; ((row_y++))
 
     # 5. Traffic — live request rate + top destinations from access.log.
