@@ -332,14 +332,34 @@ run_continuous() {
             update_proxy_auth
         done
     elif [ -n "$AUTH_TOKEN_FETCH_CMD" ]; then
-        # Token-fetch mode: wake at AUTH_TOKEN_REFRESH_INTERVAL and call
-        # the user-defined fetch cmd. The endpoint is idempotent (returns
-        # the live token when still valid; issues a new one on expiry),
-        # so calling repeatedly is cheap and just rotates when needed.
-        log_message "Token-fetch mode: refreshing every ${AUTH_TOKEN_REFRESH_INTERVAL}s"
+        # Token-fetch mode: wake every AUTH_TOKEN_REFRESH_INTERVAL seconds,
+        # but only actually call the fetch cmd when the live token is
+        # within AUTH_TOKEN_REFRESH_THRESHOLD seconds of expiring. The
+        # current expiry is published by probe_token_info into
+        # $STATE_DIR/token_expires_epoch — read it on each tick.
+        # Skipping when the token is comfortably valid avoids hammering
+        # the API and prevents spurious "cookie expired" log spam if the
+        # cookie ever drifts out of sync.
+        log_message "Token-fetch mode: tick=${AUTH_TOKEN_REFRESH_INTERVAL}s, refresh-when-ttl<${AUTH_TOKEN_REFRESH_THRESHOLD}s"
         while [ ! -f "$STOPPED_FILE" ]; do
             sleep "$AUTH_TOKEN_REFRESH_INTERVAL" 200>&- & wait $! 2>/dev/null
             [ -f "$STOPPED_FILE" ] && break
+
+            local expires_at ttl
+            expires_at=$(cat "$STATE_DIR/token_expires_epoch" 2>/dev/null || true)
+            if [ -n "$expires_at" ]; then
+                ttl=$(( expires_at - $(date +%s) ))
+                if (( ttl > AUTH_TOKEN_REFRESH_THRESHOLD )); then
+                    # Token still has plenty of life — don't fetch.
+                    continue
+                fi
+                log_message "Token TTL ${ttl}s < threshold ${AUTH_TOKEN_REFRESH_THRESHOLD}s — refreshing"
+            else
+                # No expiry info yet (probe hasn't run or info call
+                # failed). Fetch once to bootstrap so future ticks have
+                # something to compare against.
+                log_message "No token expiry info yet — fetching to bootstrap"
+            fi
             fetch_token >/dev/null 2>&1 || \
                 log_message "Token refresh failed (cookie expired? See 'proxy refresh-token' for details)"
         done

@@ -45,10 +45,18 @@ auth:
   # (the file is gitignored).
   session-cookie:
 
-  # OPTIONAL: how often (seconds) the daemon refreshes the token in
-  # auto-fetch mode. Default 300 (5 min). Lowering only matters if your
-  # token TTL is short.
+  # OPTIONAL: how often (seconds) the daemon checks whether the token
+  # needs refreshing. Default 300 (5 min). Each check is just a state
+  # file read; the actual fetch only fires when the token is close to
+  # expiring (see token-refresh-threshold below).
   token-refresh-interval: 300
+
+  # OPTIONAL: refresh the token only when its remaining lifetime drops
+  # below this threshold (seconds). Default 3600 (1 hour). Tokens with
+  # multi-day lifetimes mean the API gets called once per token, not
+  # once per interval — keeps log noise low and avoids hammering the
+  # token-issuing endpoint.
+  token-refresh-threshold: 3600
 
 # The upstream parent proxy this manager forwards to.
 upstream:
