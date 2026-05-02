@@ -553,9 +553,14 @@ time_sparkline() {
         else
             local idx=$(( (t - min) * 6 / range ))
             (( idx < 0 )) && idx=0; (( idx > 6 )) && idx=6
+            # Three severity levels:
+            #   row_color — all requests in this bucket succeeded
+            #   yellow    — at least one failure (warning: degraded)
+            #   red       — failures are the majority (broken)
             local cell_color="$row_color"
-            # Failures dominate this bucket → red regardless of row's color.
-            (( f * 2 >= t )) && cell_color="$FG_RED"
+            if   (( f * 2 >= t )); then cell_color="$FG_RED"
+            elif (( f > 0 ));      then cell_color="$FG_YEL"
+            fi
             out+="${cell_color}${SPARK_CHARS[$idx]}"
         fi
     done
