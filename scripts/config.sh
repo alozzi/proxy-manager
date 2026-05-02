@@ -60,6 +60,7 @@ PROFILE="${PROFILE:-default}"
 AUTH_USER=$(_yaml '.auth.username')
 AUTH_PASSWORD=$(_yaml '.auth.static-password')
 AUTH_TOTP_SECRET=$(_yaml '.auth.totp-secret')
+AUTH_TOKEN_FETCH_CMD=$(_yaml '.auth.token-fetch-cmd')
 
 UPSTREAM_HOST=$(_yaml '.upstream.host')
 UPSTREAM_PORT=$(_yaml '.upstream.port')
@@ -129,7 +130,7 @@ if [ "$_config_errors" -gt 0 ]; then
 fi
 
 export _STATE_FILE PROFILE
-export AUTH_USER AUTH_PASSWORD AUTH_TOTP_SECRET
+export AUTH_USER AUTH_PASSWORD AUTH_TOTP_SECRET AUTH_TOKEN_FETCH_CMD
 export UPSTREAM_HOST UPSTREAM_PORT LOCAL_PORT
 export TEST_DIRECT_URL TEST_UPSTREAM_URL TEST_PRODUCTION_URL
 export TOTP_PERIOD REFRESH_MARGIN MONITOR_INTERVAL

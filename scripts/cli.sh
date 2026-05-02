@@ -35,7 +35,9 @@ Service:
   render              Re-render squid.conf without restart (debug)
 
 Authentication:
-  token NEW           Rotate the static password and restart
+  token NEW           Rotate the static password / access token manually
+  refresh-token       Fetch a fresh token via auth.token-fetch-cmd and
+                      rotate (configure in proxy.conf.yaml first)
 
 Configuration (profile-scoped):
   domains             List bypass + upstream-route domains
@@ -80,6 +82,7 @@ case "${1:-help}" in
     monitor)               "$MANAGER_SCRIPT" monitor ;;
     render)                "$MANAGER_SCRIPT" render ;;
     token)                 shift; "$MANAGER_SCRIPT" token "$@" ;;
+    refresh-token|fetch-token) "$MANAGER_SCRIPT" refresh-token ;;
     setup)                 "$SETUP_SCRIPT" ;;
 
     top|monitor-live)      exec "$TOP_SCRIPT" ;;

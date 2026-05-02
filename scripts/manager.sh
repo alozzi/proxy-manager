@@ -327,6 +327,69 @@ run_continuous() {
     rm -f "$LOCK_FILE" "$PID_FILE"
 }
 
+# ─── Token fetch (optional, configurable via auth.token-fetch-cmd) ───────
+# Runs the user-supplied shell command, captures its stdout as the new
+# access token, and rotates squid + the yaml. Token-fetch-cmd is opaque
+# to us — it's just expected to print the token. Any auth (Cookie,
+# Bearer, OAuth, etc.) is encoded in the user's command.
+fetch_token() {
+    if [ -z "$AUTH_TOKEN_FETCH_CMD" ]; then
+        echo "ERROR: auth.token-fetch-cmd is not configured." >&2
+        echo "       Add a curl command (or anything that prints the new token to stdout)" >&2
+        echo "       to proxy.conf.yaml under auth.token-fetch-cmd. See" >&2
+        echo "       proxy.conf.example.yaml for an example." >&2
+        return 1
+    fi
+    log_message "Fetching new token via auth.token-fetch-cmd"
+
+    local out rc
+    out=$(bash -c "$AUTH_TOKEN_FETCH_CMD" 2>&1)
+    rc=$?
+    if (( rc != 0 )); then
+        log_message "ERROR: token-fetch-cmd exited $rc"
+        echo "Command output:" >&2
+        echo "$out" >&2
+        return 1
+    fi
+    if [ -z "$out" ]; then
+        log_message "ERROR: token-fetch-cmd produced empty output"
+        return 1
+    fi
+    # Sanity check: HTML in the output usually means the auth (cookie,
+    # bearer, etc.) expired and we got a login page back.
+    if [[ "$out" == *"<html"* ]] || [[ "$out" == *"<!DOCTYPE"* ]]; then
+        log_message "ERROR: got HTML — auth likely expired (refresh your session cookie)"
+        echo "First 200 chars of response:" >&2
+        echo "${out:0:200}" >&2
+        return 1
+    fi
+    # Trim whitespace.
+    local new_token; new_token=$(printf '%s' "$out" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    if [ -z "$new_token" ]; then
+        log_message "ERROR: token-fetch-cmd output was all whitespace"
+        return 1
+    fi
+    # Sanity guards before clobbering the live password:
+    #   • yq prints "null" when a JSON field is missing or the input was
+    #     empty (e.g. the API redirected to a login page with no body).
+    #   • Tokens are typically long opaque strings; reject anything under
+    #     8 chars as almost certainly not a real token.
+    if [ "$new_token" = "null" ] || [ "$new_token" = "false" ] || [ "$new_token" = "true" ]; then
+        log_message "ERROR: token-fetch-cmd returned '$new_token' (likely auth failed / empty response). Refusing to rotate."
+        return 1
+    fi
+    if (( ${#new_token} < 8 )); then
+        log_message "ERROR: token-fetch-cmd returned an implausibly short token (${#new_token} chars). Refusing to rotate."
+        return 1
+    fi
+    if [ "$new_token" = "$AUTH_PASSWORD" ]; then
+        log_message "Token unchanged — skipping rotation"
+        return 0
+    fi
+    log_message "Got new token (${#new_token} chars), rotating"
+    rotate_token "$new_token"
+}
+
 # ─── Token rotation ───────────────────────────────────────────────────────
 # Updates the static-password in proxy.conf.yaml. Re-renders + restarts.
 rotate_token() {
@@ -452,6 +515,10 @@ case "${1:-status}" in
 
     token)
         rotate_token "$2"
+        ;;
+
+    refresh-token|fetch-token)
+        fetch_token
         ;;
 
     render)

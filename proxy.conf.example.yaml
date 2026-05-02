@@ -25,6 +25,16 @@ auth:
   static-password: ${PROXY_PASSWORD}      # static password OR access token
   totp-secret: ${PROXY_TOTP_SECRET}       # OPTIONAL: base32 TOTP seed (RFC 4648)
 
+  # OPTIONAL: a shell command that prints a fresh access token to stdout.
+  # Used by `proxy refresh-token` to rotate the upstream credential
+  # without manual paste. Anything is allowed — typically a curl that
+  # presents some cached auth to your token-issuing API. Keep secrets
+  # out of this file by referencing env vars (envsubst is applied).
+  #
+  # Example (Cookie-jar from a browser-exported session):
+  #   token-fetch-cmd: 'curl -sf -X POST -H "Cookie: session=${PROXY_SESSION_COOKIE}" https://api.example.com/token/generate | yq -p json -r .token'
+  token-fetch-cmd:
+
 # The upstream parent proxy this manager forwards to.
 upstream:
   host: proxy.your-org.example
