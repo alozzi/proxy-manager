@@ -842,17 +842,22 @@ build_top_host_row() {
         "$count" "$D" "$host_w" "$host" "$R")
     left=$(pad_r "$left_w" "$left")
 
-    # Tally with exact direct/parent split. Bar takes the rest of spark_w.
+    # Tally with exact direct/parent split. %-5d so up to 99999 aligns
+    # cleanly column-wise across rows; bar takes the remaining spark_w.
     local tally
-    tally=$(printf '%sd:%s%-3d %sp:%s%-3d' "$D" "$R" "$direct" "$D" "$R" "$parent")
+    tally=$(printf '%sd:%s%-5d %sp:%s%-5d' "$D" "$R" "$direct" "$D" "$R" "$parent")
     local tally_v; tally_v=$(vlen "$tally")
     local bar_w=$((spark_w - tally_v - 1))
     (( bar_w < 4 )) && bar_w=4
 
-    # Color the row by the dominant routing class.
+    # Color the row by the dominant routing class. Colors match the per-list
+    # panels in the Network section so the same meaning carries across:
+    #   green = host's traffic went DIRECT (bypassed upstream)
+    #   cyan  = host's traffic went via the upstream PARENT proxy
+    #   red   = failures (HIER_NONE / 503 / etc.) dominate
     local color="$D"
     if (( direct > parent && direct > other )); then color="$FG_GRN"
-    elif (( parent > direct && parent > other )); then color="$FG_MAG"
+    elif (( parent > direct && parent > other )); then color="$FG_CYA"
     elif (( other > 0 ));                        then color="$FG_RED"
     fi
 
