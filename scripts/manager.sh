@@ -26,14 +26,21 @@ totp_remaining() {
 }
 
 # ─── Squid config rendering ───────────────────────────────────────────────
-# Render squid.conf from template + current TOTP. Atomic via temp+mv.
+# Render squid.conf from template. The auth string depends on mode:
+#   - TOTP mode (auth.totp-secret set):    user:static-pw,TOTP
+#   - Token mode (auth.totp-secret blank): user:static-pw     (just the token)
 render_squid_conf() {
-    local totp; totp=$(generate_totp)
-    if [ -z "$totp" ]; then
-        log_message "ERROR: TOTP generation failed (oathtool returned empty)"
-        return 1
+    local login
+    if [ -n "$AUTH_TOTP_SECRET" ]; then
+        local totp; totp=$(generate_totp)
+        if [ -z "$totp" ]; then
+            log_message "ERROR: TOTP generation failed (oathtool returned empty)"
+            return 1
+        fi
+        login="${AUTH_USER}:${AUTH_PASSWORD},${totp}"
+    else
+        login="${AUTH_USER}:${AUTH_PASSWORD}"
     fi
-    local login="${AUTH_USER}:${AUTH_PASSWORD},${totp}"
 
     # Build CUSTOM_PORTS section from ports.txt — one line per service:
     #   .host.example.com:9000   →  acl SSL_ports port 9000
@@ -297,16 +304,25 @@ test_connectivity() {
 run_continuous() {
     log_message "Auth manager started"
     update_proxy_auth
-    while [ ! -f "$STOPPED_FILE" ]; do
-        local remain; remain=$(totp_remaining)
-        local sleep_for=$((remain - REFRESH_MARGIN))
-        # If we're already inside the refresh window, wait for the next cycle.
-        (( sleep_for <= 0 )) && sleep_for=$((sleep_for + TOTP_PERIOD))
-        sleep "$sleep_for" &
-        wait $! 2>/dev/null
-        [ -f "$STOPPED_FILE" ] && break
-        update_proxy_auth
-    done
+    if [ -z "$AUTH_TOTP_SECRET" ]; then
+        # Token mode: render once and idle. The token is rotated manually
+        # via `proxy token NEW`, which handles its own re-render+restart.
+        log_message "Static-token mode: no periodic refresh"
+        while [ ! -f "$STOPPED_FILE" ]; do
+            sleep 60 & wait $! 2>/dev/null
+        done
+    else
+        # TOTP mode: refresh just before each rollover.
+        while [ ! -f "$STOPPED_FILE" ]; do
+            local remain; remain=$(totp_remaining)
+            local sleep_for=$((remain - REFRESH_MARGIN))
+            (( sleep_for <= 0 )) && sleep_for=$((sleep_for + TOTP_PERIOD))
+            sleep "$sleep_for" &
+            wait $! 2>/dev/null
+            [ -f "$STOPPED_FILE" ] && break
+            update_proxy_auth
+        done
+    fi
     log_message "Auth manager stopped"
     rm -f "$LOCK_FILE" "$PID_FILE"
 }

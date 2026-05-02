@@ -7,13 +7,23 @@
 # under conf/ that holds runtime files (squid.conf, bypass/domains lists).
 profile: default
 
-# Upstream proxy authentication.
-# `static-password` + a 6-digit TOTP code are concatenated as `pw,totp` and
-# sent to the upstream proxy on each refresh.
+# Upstream proxy authentication. Two modes, switched by whether
+# `totp-secret` is set:
+#
+#   TOTP mode  (totp-secret filled): the upstream password is rebuilt as
+#                                    `static-password,TOTP` every TOTP step
+#                                    (30s by default) and squid is hot-
+#                                    reloaded so the fresh code takes effect.
+#
+#   Token mode (totp-secret blank):  the upstream password is just
+#                                    `static-password` — i.e. a long-lived
+#                                    access token. Rotate it manually with
+#                                    `proxy token NEW_TOKEN` (no periodic
+#                                    refresh runs).
 auth:
   username: ${PROXY_USER}                 # e.g. user@company.com
-  static-password: ${PROXY_PASSWORD}      # the long static password issued to you
-  totp-secret: ${PROXY_TOTP_SECRET}       # base32 TOTP seed (RFC 4648)
+  static-password: ${PROXY_PASSWORD}      # static password OR access token
+  totp-secret: ${PROXY_TOTP_SECRET}       # OPTIONAL: base32 TOTP seed (RFC 4648)
 
 # The upstream parent proxy this manager forwards to.
 upstream:

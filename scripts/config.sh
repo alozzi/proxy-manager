@@ -114,8 +114,11 @@ _require() {
 }
 
 _require AUTH_USER          "Upstream username"
-_require AUTH_PASSWORD      "Static password"
-_require AUTH_TOTP_SECRET   "TOTP secret"
+_require AUTH_PASSWORD      "Static password / access token"
+# TOTP is optional now: if auth.totp-secret is set, the upstream password
+# is `static-pw,TOTP` and gets refreshed every TOTP_PERIOD seconds. If
+# blank, the static-password value is used as-is — i.e. it's a long-lived
+# access token rotated manually via `proxy token NEW`.
 _require UPSTREAM_HOST      "Upstream host"
 
 if [ "$_config_errors" -gt 0 ]; then

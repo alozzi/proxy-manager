@@ -705,11 +705,18 @@ build_auth_rows() {
     else
         AUTH_LEFT_ROWS+=("$(cell_kv $lw 'Last refresh' "$D—$R")")
     fi
-    AUTH_LEFT_ROWS+=("$(cell_kv $lw 'Static pwd' "${D}${#AUTH_PASSWORD} chars$R")")
-
-    AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'TOTP refresh' "$(build_totp_bar)")")
-    AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'TOTP secret' "${D}${#AUTH_TOTP_SECRET} chars$R")")
-    AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Margin' "${D}${REFRESH_MARGIN}s pre-roll$R")")
+    if [ -n "$AUTH_TOTP_SECRET" ]; then
+        AUTH_LEFT_ROWS+=("$(cell_kv $lw 'Static pwd' "${D}${#AUTH_PASSWORD} chars$R")")
+        AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'TOTP refresh' "$(build_totp_bar)")")
+        AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'TOTP secret' "${D}${#AUTH_TOTP_SECRET} chars$R")")
+        AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Margin' "${D}${REFRESH_MARGIN}s pre-roll$R")")
+    else
+        # Token mode: no TOTP. The 'Static pwd' is the access token itself.
+        AUTH_LEFT_ROWS+=("$(cell_kv $lw 'Token' "${D}${#AUTH_PASSWORD} chars$R")")
+        AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Auth mode' "${FG_YEL}static token$R")")
+        AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Refresh' "${D}manual via 'proxy token NEW'$R")")
+        AUTH_RIGHT_ROWS+=("$(cell_kv $lw '' "")")
+    fi
 }
 
 # Append a per-category rule panel (header + sorted rule lines) to the
