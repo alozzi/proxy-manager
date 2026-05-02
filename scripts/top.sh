@@ -602,73 +602,127 @@ build_totp_bar() {
     printf '%s%s%s%s%s%s   %s%2ds%s' "$color" "$f" "$R" "$D" "$e" "$R" "$D" "$remaining" "$R"
 }
 
+# Service is split into two quarter-columns inside its half-width box:
+#   left  — runtime: container + uptime, profile, listen port
+#   right — manager: auth-manager process, cron auto-startup
 build_service_rows() {
-    local lw=14
+    local lw=10
     local container auth_mgr cron container_since
     container=$(s_get container 'unknown')
     auth_mgr=$(s_get auth_mgr 'unknown')
     cron=$(s_get cron 'unknown')
     container_since=$(s_get container_since '')
 
-    SERVICE_ROWS=()
+    SERVICE_LEFT_ROWS=()
+    SERVICE_RIGHT_ROWS=()
+
+    # Left: container status (uptime inline in dim parens), profile, listen.
+    local cstate
     case "$container" in
-        up)   SERVICE_ROWS+=("$(cell_kv $lw 'Container' "$(sw ok Running)")") ;;
-        down) SERVICE_ROWS+=("$(cell_kv $lw 'Container' "$(sw fail Stopped)")") ;;
-        *)    SERVICE_ROWS+=("$(cell_kv $lw 'Container' "$D— probing —$R")") ;;
+        up)
+            local uptime_text=""
+            if [ -n "$container_since" ]; then
+                local age=$(( $(date +%s) - container_since ))
+                uptime_text="  ${D}($(fmt_uptime $age))$R"
+            fi
+            cstate="$(sw ok Running)$uptime_text" ;;
+        down) cstate="$(sw fail Stopped)" ;;
+        *)    cstate="$D— probing —$R" ;;
     esac
-    if [[ "$container" == "up" ]] && [ -n "$container_since" ]; then
-        local age=$(( $(date +%s) - container_since ))
-        SERVICE_ROWS+=("$(cell_kv $lw 'Uptime' "$D$(fmt_uptime $age)$R")")
-    fi
-    SERVICE_ROWS+=("$(cell_kv $lw 'Profile' "$FG_CYA$PROFILE$R")")
-    SERVICE_ROWS+=("$(cell_kv $lw 'Listen' "$FG_CYA:${LOCAL_PORT}$R")")
+    SERVICE_LEFT_ROWS+=("$(cell_kv $lw 'Container' "$cstate")")
+    SERVICE_LEFT_ROWS+=("$(cell_kv $lw 'Profile' "$FG_CYA$PROFILE$R")")
+    SERVICE_LEFT_ROWS+=("$(cell_kv $lw 'Listen' "$FG_CYA:${LOCAL_PORT}$R")")
+
+    # Right: auth-manager + cron auto-startup.
     case "$auth_mgr" in
-        running:*) SERVICE_ROWS+=("$(cell_kv $lw 'Auth manager' "$(sw ok Running)   ${D}PID ${auth_mgr#running:}$R")") ;;
-        stopped)   SERVICE_ROWS+=("$(cell_kv $lw 'Auth manager' "$(sw fail Stopped)")") ;;
-        *)         SERVICE_ROWS+=("$(cell_kv $lw 'Auth manager' "$D—$R")") ;;
+        running:*) SERVICE_RIGHT_ROWS+=("$(cell_kv $lw 'Auth mgr' "$(sw ok Running)   ${D}PID ${auth_mgr#running:}$R")") ;;
+        stopped)   SERVICE_RIGHT_ROWS+=("$(cell_kv $lw 'Auth mgr' "$(sw fail Stopped)")") ;;
+        *)         SERVICE_RIGHT_ROWS+=("$(cell_kv $lw 'Auth mgr' "$D—$R")") ;;
     esac
     case "$cron" in
-        enabled)  SERVICE_ROWS+=("$(cell_kv $lw 'Auto-startup' "$(sw ok Enabled)")") ;;
-        disabled) SERVICE_ROWS+=("$(cell_kv $lw 'Auto-startup' "${D}Disabled$R")") ;;
-        *)        SERVICE_ROWS+=("$(cell_kv $lw 'Auto-startup' "$D—$R")") ;;
+        enabled)  SERVICE_RIGHT_ROWS+=("$(cell_kv $lw 'Auto-start' "$(sw ok Enabled)")") ;;
+        disabled) SERVICE_RIGHT_ROWS+=("$(cell_kv $lw 'Auto-start' "${D}Disabled$R")") ;;
+        *)        SERVICE_RIGHT_ROWS+=("$(cell_kv $lw 'Auto-start' "$D—$R")") ;;
     esac
 }
 
+# Authentication is split into two quarter-columns inside its half-width box:
+#   left  — credentials: user, last refresh, static password size
+#   right — TOTP: live progress bar, secret size, refresh margin
 build_auth_rows() {
-    local lw=15
+    local lw=12
     local last_refresh_epoch
     last_refresh_epoch=$(s_get last_refresh_epoch '')
 
-    AUTH_ROWS=()
-    AUTH_ROWS+=("$(cell_kv $lw 'User' "$FG_CYA$AUTH_USER$R")")
-    AUTH_ROWS+=("$(cell_kv $lw 'TOTP refresh' "$(build_totp_bar)")")
+    AUTH_LEFT_ROWS=()
+    AUTH_RIGHT_ROWS=()
+
+    AUTH_LEFT_ROWS+=("$(cell_kv $lw 'User' "$FG_CYA$AUTH_USER$R")")
     if [ -n "$last_refresh_epoch" ]; then
         local age=$(( $(date +%s) - last_refresh_epoch ))
         local age_color="$D"
-        # If older than two TOTP periods, something's stalled.
         (( age > TOTP_PERIOD * 2 )) && age_color="$FG_YEL"
-        AUTH_ROWS+=("$(cell_kv $lw 'Last refresh' "${age_color}$(fmt_uptime $age) ago$R")")
+        AUTH_LEFT_ROWS+=("$(cell_kv $lw 'Last refresh' "${age_color}$(fmt_uptime $age) ago$R")")
     else
-        AUTH_ROWS+=("$(cell_kv $lw 'Last refresh' "$D—$R")")
+        AUTH_LEFT_ROWS+=("$(cell_kv $lw 'Last refresh' "$D—$R")")
     fi
-    AUTH_ROWS+=("$(cell_kv $lw 'TOTP secret' "${D}configured (${#AUTH_TOTP_SECRET} chars)$R")")
-    AUTH_ROWS+=("$(cell_kv $lw 'Static pwd' "${D}configured (${#AUTH_PASSWORD} chars)$R")")
-    AUTH_ROWS+=("$(cell_kv $lw 'Refresh margin' "${D}${REFRESH_MARGIN}s before rollover$R")")
+    AUTH_LEFT_ROWS+=("$(cell_kv $lw 'Static pwd' "${D}${#AUTH_PASSWORD} chars$R")")
+
+    AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'TOTP refresh' "$(build_totp_bar)")")
+    AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'TOTP secret' "${D}${#AUTH_TOTP_SECRET} chars$R")")
+    AUTH_RIGHT_ROWS+=("$(cell_kv $lw 'Margin' "${D}${REFRESH_MARGIN}s pre-roll$R")")
 }
 
+# Append a per-category rule panel (header + sorted rule lines) to the
+# named array. Used by both Network columns. Each rule line is "count rule"
+# from $STATE_DIR/$rules_file; zero-hit rules are dimmed.
+_append_rule_panel() {
+    local arr_name=$1 title=$2 color=$3 rules_file=$4 list_count=$5 last_age=$6 max_rules=$7
+    local file="$STATE_DIR/$rules_file"
+    local age_tag=""
+    [ -n "$last_age" ] && [ "$last_age" != "—" ] && age_tag="   ${D}(edited ${last_age} ago)$R"
+    local noun="entries"
+    [ "$list_count" = "1" ] && noun="entry"
+    local header
+    header=$(printf '%s%s%s %s· %s %s%s%s' \
+        "$B$color" "$title" "$R" "$D" "$list_count" "$noun" "$R" "$age_tag")
+    eval "$arr_name+=(\"\$header\")"
+
+    if [ ! -f "$file" ] || [ ! -s "$file" ]; then
+        eval "$arr_name+=(\"   \${D}(empty list)\$R\")"
+        eval "$arr_name+=(\"\")"
+        return
+    fi
+    local n=0 line row
+    while IFS=$'\t' read -r count rule; do
+        (( n >= max_rules )) && break
+        local r="$rule"
+        [ "${#r}" -gt 38 ] && r="${r:0:37}…"
+        if [ "$count" = "0" ]; then
+            row=$(printf '  %s%6s  %s%s' "$D" "$count" "$r" "$R")
+        else
+            row=$(printf '  %s%6s%s  %s' "$color" "$count" "$R" "$r")
+        fi
+        eval "$arr_name+=(\"\$row\")"
+        ((n++))
+    done < "$file"
+    eval "$arr_name+=(\"\")"   # spacer between panels
+}
+
+# Network LEFT column: connectivity (Upstream/VPN with the URL inline) +
+# the Upstream and Services rule panels. The Lists summary row is gone —
+# the per-category panels make it redundant.
 build_network_rows() {
-    local lw=14
+    local lw=10
     local upstream_tcp vpn
     upstream_tcp=$(s_get upstream_tcp 'unknown')
     vpn=$(s_get vpn 'unknown')
 
     NET_ROWS=()
     case "$upstream_tcp" in
-        ok)   NET_ROWS+=("$(cell_kv $lw 'Upstream' "$(sw ok Reachable)")")
-              NET_ROWS+=("$(cell_kv $lw '' "${D}${UPSTREAM_HOST}:${UPSTREAM_PORT}$R")") ;;
-        fail) NET_ROWS+=("$(cell_kv $lw 'Upstream' "$(sw fail Unreachable)")")
-              NET_ROWS+=("$(cell_kv $lw '' "${D}${UPSTREAM_HOST}:${UPSTREAM_PORT}$R")") ;;
-        *)    NET_ROWS+=("$(cell_kv $lw 'Upstream' "$D—$R")") ;;
+        ok)   NET_ROWS+=("$(cell_kv $lw 'Upstream' "$(sw ok Reachable)   ${D}${UPSTREAM_HOST}:${UPSTREAM_PORT}$R")") ;;
+        fail) NET_ROWS+=("$(cell_kv $lw 'Upstream' "$(sw fail Unreachable) ${D}${UPSTREAM_HOST}:${UPSTREAM_PORT}$R")") ;;
+        *)    NET_ROWS+=("$(cell_kv $lw 'Upstream' "$D— ${UPSTREAM_HOST}:${UPSTREAM_PORT}$R")") ;;
     esac
     case "$vpn" in
         up)   NET_ROWS+=("$(cell_kv $lw 'VPN' "$(sw ok Connected)   ${D}(advisory)$R")") ;;
@@ -676,62 +730,18 @@ build_network_rows() {
         *)    NET_ROWS+=("$(cell_kv $lw 'VPN' "$D—$R")") ;;
     esac
     NET_ROWS+=("")
-    # Compact summary pointing at the right-column detail.
-    local rb ru rs
-    rb=$(s_get routing_bypass   '0')
-    ru=$(s_get routing_upstream '0')
-    rs=$(s_get routing_services '0')
-    NET_ROWS+=("$(cell_kv $lw 'Lists' \
-        "${FG_GRN}$rb$R bypass · ${FG_CYA}$ru$R upstream · ${FG_MAG}$rs$R services")")
-    NET_ROWS+=("$(cell_kv $lw '' "${D}→ usage breakdown on the right$R")")
+    _append_rule_panel NET_ROWS "Upstream" "$FG_CYA" rules_upstream \
+        "$(s_get routing_upstream 0)" "$(s_get routing_age_upstream '—')" 20
+    _append_rule_panel NET_ROWS "Services" "$FG_MAG" rules_service \
+        "$(s_get routing_services 0)" "$(s_get routing_age_services '—')" 20
 }
 
-# Right side of the Network box: stacked per-category panels showing the
-# RULES (entries from bypass.txt / domains.txt / ports.txt) themselves,
-# with each rule's 24h hit-count annotated. Sorted by hit count desc;
-# zero-hit rules still appear (dimmed) so the full rule list is visible.
-# Color of header matches the per-category color in the left summary
-# (green/cyan/magenta for bypass/upstream/service).
+# Network RIGHT column: just the Bypass rule panel (it's the longest list,
+# so it gets its own column).
 build_network_right_rows() {
     NET_RIGHT_ROWS=()
-
-    _add_panel() {
-        local title="$1" color="$2" rules_file="$3" list_count="$4" last_age="$5"
-        local file="$STATE_DIR/$rules_file"
-        # Header: "Bypass  ·  12 entries          (edited 2d ago)"
-        local age_tag=""
-        [ -n "$last_age" ] && [ "$last_age" != "—" ] && age_tag="   ${D}(edited ${last_age} ago)$R"
-        local noun="entries"
-        [ "$list_count" = "1" ] && noun="entry"
-        NET_RIGHT_ROWS+=("$(printf '%s%s%s %s· %s %s%s%s' \
-            "$B$color" "$title" "$R" "$D" "$list_count" "$noun" "$R" "$age_tag")")
-
-        if [ ! -f "$file" ] || [ ! -s "$file" ]; then
-            NET_RIGHT_ROWS+=("   ${D}(empty list)$R")
-            NET_RIGHT_ROWS+=("")
-            return
-        fi
-        local n=0
-        while IFS=$'\t' read -r count rule; do
-            (( n >= 20 )) && break
-            local r="$rule"
-            [ "${#r}" -gt 38 ] && r="${r:0:37}…"
-            # Zero-hit rules dim out so active ones pop visually.
-            if [ "$count" = "0" ]; then
-                NET_RIGHT_ROWS+=("$(printf '  %s%6s  %s%s' "$D" "$count" "$r" "$R")")
-            else
-                NET_RIGHT_ROWS+=("$(printf '  %s%6s%s  %s' "$color" "$count" "$R" "$r")")
-            fi
-            ((n++))
-        done < "$file"
-        NET_RIGHT_ROWS+=("")    # spacer between panels
-    }
-
-    _add_panel "Bypass"   "$FG_GRN" rules_bypass   "$(s_get routing_bypass   0)" "$(s_get routing_age_bypass   '—')"
-    _add_panel "Upstream" "$FG_CYA" rules_upstream "$(s_get routing_upstream 0)" "$(s_get routing_age_upstream '—')"
-    _add_panel "Services" "$FG_MAG" rules_service  "$(s_get routing_services 0)" "$(s_get routing_age_services '—')"
-
-    unset -f _add_panel
+    _append_rule_panel NET_RIGHT_ROWS "Bypass" "$FG_GRN" rules_bypass \
+        "$(s_get routing_bypass 0)" "$(s_get routing_age_bypass '—')" 20
 }
 
 build_probe_row() {
@@ -917,12 +927,18 @@ render() {
         left_w=$COLS; right_w=0
     fi
 
-    local serv_n=${#SERVICE_ROWS[@]} auth_n=${#AUTH_ROWS[@]}
+    # Service + Auth boxes each have an internal quarter-column split.
+    # Section height = max of: serviceL, serviceR, authL, authR.
+    local s_l=${#SERVICE_LEFT_ROWS[@]} s_r=${#SERVICE_RIGHT_ROWS[@]}
+    local a_l=${#AUTH_LEFT_ROWS[@]}    a_r=${#AUTH_RIGHT_ROWS[@]}
+    local serv_n=$(( s_l > s_r ? s_l : s_r ))
+    local auth_n=$(( a_l > a_r ? a_l : a_r ))
     local top_n
     if (( two_col == 1 )); then
         top_n=$(( serv_n > auth_n ? serv_n : auth_n ))
     else
-        top_n=$(( serv_n + auth_n + 1 ))
+        # Stacked: serviceL + serviceR + authL + authR + 3 separators
+        top_n=$(( s_l + s_r + a_l + a_r + 3 ))
     fi
     # Network section height = max(left_rows, right_rows) when two-column,
     # else stacked. Right column has per-category panels which dominate.
@@ -946,29 +962,49 @@ render() {
     move 2 1
     printf '%s%s%s%s' "$D" "$(hr "$COLS")" "$R" "$CLR_EOL"
 
-    # 2. Service | Auth (two-col when wide; stacked when narrow)
+    # 2. Service | Auth (two boxes side-by-side, each internally split into
+    # quarter columns: Service = runtime|manager, Auth = creds|TOTP).
     local row_y=3
+
+    # Combine left + right quarters of one half-width box into one row.
+    # Inner = box_w - 4 (│+space+space+│); divider " │ " takes 3.
+    quarter_combine() {
+        local box_w=$1 left=$2 right=$3
+        local inner=$((box_w - 4))
+        local q=$(( (inner - 3) / 2 ))
+        local lp; lp=$(pad_r "$q" "$left")
+        printf '%s %s│%s %s' "$lp" "$D" "$R" "$right"
+    }
+
     if (( two_col == 1 )); then
         move $row_y 1; printf '%s%s%s' "$(box_top 'Service' "$left_w")" "$(box_top 'Authentication' "$right_w")" "$CLR_EOL"
         ((row_y++))
         local i
         for ((i=0; i<top_n; i++)); do
             move $row_y 1
+            local s_row a_row
+            s_row=$(quarter_combine "$left_w"  "${SERVICE_LEFT_ROWS[i]:-}" "${SERVICE_RIGHT_ROWS[i]:-}")
+            a_row=$(quarter_combine "$right_w" "${AUTH_LEFT_ROWS[i]:-}"    "${AUTH_RIGHT_ROWS[i]:-}")
             printf '%s%s%s' \
-                "$(box_row "$left_w"  "${SERVICE_ROWS[i]:-}")" \
-                "$(box_row "$right_w" "${AUTH_ROWS[i]:-}")" \
+                "$(box_row "$left_w"  "$s_row")" \
+                "$(box_row "$right_w" "$a_row")" \
                 "$CLR_EOL"
             ((row_y++))
         done
         move $row_y 1; printf '%s%s%s' "$(box_bot "$left_w")" "$(box_bot "$right_w")" "$CLR_EOL"
         ((row_y++))
     else
+        # Single-column fallback: just stack everything (no internal split).
         move $row_y 1; printf '%s%s' "$(box_top 'Service' "$COLS")" "$CLR_EOL"; ((row_y++))
-        for r in "${SERVICE_ROWS[@]}"; do move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$r")" "$CLR_EOL"; ((row_y++)); done
+        local r
+        for r in "${SERVICE_LEFT_ROWS[@]}";  do move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$r")" "$CLR_EOL"; ((row_y++)); done
+        for r in "${SERVICE_RIGHT_ROWS[@]}"; do move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$r")" "$CLR_EOL"; ((row_y++)); done
         move $row_y 1; printf '%s%s%s' "$D├$(hr $((COLS - 2)))┤$R" "" "$CLR_EOL"; ((row_y++))
-        for r in "${AUTH_ROWS[@]}"; do move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$r")" "$CLR_EOL"; ((row_y++)); done
+        for r in "${AUTH_LEFT_ROWS[@]}";   do move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$r")" "$CLR_EOL"; ((row_y++)); done
+        for r in "${AUTH_RIGHT_ROWS[@]}";  do move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$r")" "$CLR_EOL"; ((row_y++)); done
         move $row_y 1; printf '%s%s' "$(box_bot "$COLS")" "$CLR_EOL"; ((row_y++))
     fi
+    unset -f quarter_combine
 
     # 3. Network (full width box; internally two-column when wide enough)
     move $row_y 1; printf '%s%s' "$(box_top 'Network' "$COLS")" "$CLR_EOL"; ((row_y++))
