@@ -330,6 +330,10 @@ probe_access() {
 }
 
 probe_urls() {
+    # --max-time bounds the WHOLE operation (TLS handshake, request, body).
+    # --connect-timeout alone only bounds the TCP connect — a curl that
+    # gets past connect but stalls mid-handshake hangs forever, blocks
+    # `wait` below, and freezes every subsequent url sample.
     local direct_raw="$STATE_DIR/.url_direct.raw"
     local up_raw="$STATE_DIR/.url_up.raw"
     local prod_raw="$STATE_DIR/.url_prod.raw"
@@ -337,17 +341,17 @@ probe_urls() {
 
     if [ -n "$TEST_DIRECT_URL" ]; then
         ( curl -x "http://localhost:${LOCAL_PORT}" -k -I "$TEST_DIRECT_URL" \
-            --connect-timeout 4 -s -o /dev/null \
+            --connect-timeout 4 --max-time 8 -s -o /dev/null \
             -w '%{http_code} %{time_total}\n' > "$direct_raw" 2>/dev/null ) &
     fi
     if [ -n "$TEST_UPSTREAM_URL" ]; then
         ( curl -x "http://localhost:${LOCAL_PORT}" -k -I "$TEST_UPSTREAM_URL" \
-            --connect-timeout 4 -s -o /dev/null \
+            --connect-timeout 4 --max-time 8 -s -o /dev/null \
             -w '%{http_code} %{time_total}\n' > "$up_raw" 2>/dev/null ) &
     fi
     if [ -n "$TEST_PRODUCTION_URL" ]; then
         ( curl -x "http://localhost:${LOCAL_PORT}" -k -I "$TEST_PRODUCTION_URL" \
-            --connect-timeout 4 -s -o /dev/null \
+            --connect-timeout 4 --max-time 8 -s -o /dev/null \
             -w '%{http_code} %{time_total}\n' > "$prod_raw" 2>/dev/null ) &
     fi
     wait
