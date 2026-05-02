@@ -314,13 +314,19 @@ run_continuous() {
 
     update_proxy_auth
 
+    # Critical: every backgrounded `sleep` in this loop closes fd 200
+    # (the lock fd) via `200>&-`. Otherwise the sleep child inherits the
+    # lock fd and a kill-9 of the daemon leaves the orphaned sleep
+    # holding the lock until its sleep duration elapses naturally —
+    # blocking the next `proxy up` (its flock fails). This is the same
+    # reason probe_loop closes fd 200 at entry.
     if [ -n "$AUTH_TOTP_SECRET" ]; then
         # TOTP mode: refresh just before each rollover.
         while [ ! -f "$STOPPED_FILE" ]; do
             local remain; remain=$(totp_remaining)
             local sleep_for=$((remain - REFRESH_MARGIN))
             (( sleep_for <= 0 )) && sleep_for=$((sleep_for + TOTP_PERIOD))
-            sleep "$sleep_for" &
+            sleep "$sleep_for" 200>&- &
             wait $! 2>/dev/null
             [ -f "$STOPPED_FILE" ] && break
             update_proxy_auth
@@ -332,7 +338,7 @@ run_continuous() {
         # so calling repeatedly is cheap and just rotates when needed.
         log_message "Token-fetch mode: refreshing every ${AUTH_TOKEN_REFRESH_INTERVAL}s"
         while [ ! -f "$STOPPED_FILE" ]; do
-            sleep "$AUTH_TOKEN_REFRESH_INTERVAL" & wait $! 2>/dev/null
+            sleep "$AUTH_TOKEN_REFRESH_INTERVAL" 200>&- & wait $! 2>/dev/null
             [ -f "$STOPPED_FILE" ] && break
             fetch_token >/dev/null 2>&1 || \
                 log_message "Token refresh failed (cookie expired? See 'proxy refresh-token' for details)"
@@ -342,7 +348,7 @@ run_continuous() {
         # `proxy token NEW`. Idle until stopped.
         log_message "Static-token mode: no periodic refresh (configure auth.token-fetch-cmd to automate)"
         while [ ! -f "$STOPPED_FILE" ]; do
-            sleep 60 & wait $! 2>/dev/null
+            sleep 60 200>&- & wait $! 2>/dev/null
         done
     fi
     stop_probes
@@ -442,17 +448,50 @@ rotate_token() {
 # ─── Main dispatch ────────────────────────────────────────────────────────
 case "${1:-status}" in
     up|start)
-        if [ -f "$LOCK_FILE" ] && [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-            echo "Auth manager already running (PID $(cat "$PID_FILE"))"
-            exit 0
-        fi
-        rm -f "$STOPPED_FILE"
-        touch "$LOCK_FILE"
+        # Belt-and-suspenders single-instance enforcement:
+        #   1. The continuous case below uses flock as the atomic guarantee.
+        #   2. Here we proactively kill any existing daemon procs (orphaned
+        #      probes from crashes, duplicates) and *wait* until they're
+        #      really gone before spawning the replacement. The probes
+        #      share fd 200 via fork(); flock is released only after the
+        #      LAST of them exits. If we don't wait, the new daemon's
+        #      flock can fail because the old fd is still pending kernel
+        #      cleanup → silent dead daemon, no probes harvested.
+        manager_self="$(readlink -f "$0")"
+        kill_existing_daemons() {
+            local attempt=0 pids
+            while true; do
+                pids=$(pgrep -f "$manager_self continuous" 2>/dev/null || true)
+                [ -z "$pids" ] && return 0
+                if (( attempt == 0 )); then
+                    log_message "Found existing daemon procs ($pids) — terminating"
+                    echo "$pids" | xargs -r kill 2>/dev/null
+                else
+                    echo "$pids" | xargs -r kill -9 2>/dev/null
+                fi
+                sleep 0.5
+                ((attempt++))
+                (( attempt > 20 )) && {
+                    log_message "ERROR: couldn't terminate existing daemons after 10s"
+                    return 1
+                }
+            done
+        }
+        kill_existing_daemons || exit 1
+        rm -f "$STOPPED_FILE" "$PID_FILE"
         start_container
-        nohup bash -c "$(readlink -f "$0") continuous" > /dev/null 2>&1 &
+        nohup bash -c "$manager_self continuous" > /dev/null 2>&1 &
         echo $! > "$PID_FILE"
+        # Verify the daemon actually started (didn't immediately exit on
+        # flock contention or other startup error).
+        sleep 1
+        if ! kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+            echo "ERROR: daemon failed to start (check $LOG_FILE)" >&2
+            rm -f "$PID_FILE"
+            exit 1
+        fi
         echo "Proxy manager started (PID: $(cat "$PID_FILE"))"
-        sleep 2
+        sleep 1
         "$0" status
         ;;
 
@@ -461,6 +500,15 @@ case "${1:-status}" in
         if [ -f "$PID_FILE" ]; then
             kill "$(cat "$PID_FILE")" 2>/dev/null
             rm -f "$PID_FILE"
+        fi
+        # Kill any orphans (probe children whose trap-driven cleanup didn't
+        # quite finish, plus any stale daemon procs from a previous crash).
+        manager_self="$(readlink -f "$0")"
+        survivors=$(pgrep -f "$manager_self continuous" 2>/dev/null || true)
+        if [ -n "$survivors" ]; then
+            echo "$survivors" | xargs -r kill 2>/dev/null
+            sleep 1
+            echo "$survivors" | xargs -r kill -9 2>/dev/null
         fi
         rm -f "$LOCK_FILE"
         stop_container
@@ -486,8 +534,21 @@ case "${1:-status}" in
         ;;
 
     continuous)
-        # Internal: launched by `up` in the background.
-        trap 'touch "$STOPPED_FILE"; rm -f "$LOCK_FILE" "$PID_FILE"; exit' INT TERM HUP
+        # Internal: launched by `up` in the background. flock guarantees
+        # there's only ever ONE continuous daemon — if a duplicate is
+        # somehow launched (race, manual run, cron tick during startup,
+        # etc.) it acquires nothing and exits cleanly. No orphan probes.
+        exec 200>"$LOCK_FILE"
+        if ! flock -n 200; then
+            log_message "Another continuous daemon already holds the lock — exiting"
+            exit 0
+        fi
+        log_message "Acquired single-instance lock (fd 200 on $LOCK_FILE)"
+        # Note: don't rm $LOCK_FILE on exit — flock unlock happens
+        # automatically when the FD closes (i.e. when this process dies).
+        # The file itself sticks around as a marker that "the daemon ran"
+        # and as the rendezvous point for the next flock.
+        trap 'touch "$STOPPED_FILE"; rm -f "$PID_FILE"; exit' INT TERM HUP
         run_continuous
         ;;
 

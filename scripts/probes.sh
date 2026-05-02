@@ -428,6 +428,15 @@ probe_token_info() {
 # locked regardless of how long their work takes. SIGUSR1 wakes a sleep
 # early (used by `proxy top`'s 'r' key for force-refresh).
 probe_loop() {
+    # Close fd 200 (the daemon's flock fd) so this probe's children — and
+    # in particular any orphaned `sleep` left behind by an aggressive
+    # kill — don't keep the lock alive. flock is held per-open-file-
+    # description; the lock releases only when EVERY inherited fd closes.
+    # Without this, a single backgrounded sleep can prevent the next
+    # daemon from starting (its flock -n fails) for the duration of the
+    # sleep's natural lifetime.
+    exec 200>&- 2>/dev/null
+
     local fn="$1" period="$2"
     trap 'true' USR1
     while true; do
