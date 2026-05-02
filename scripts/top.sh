@@ -261,7 +261,8 @@ probe_access() {
         -v hosts_out="$hosts_out" \
         -v bx_rules_out="$bx_rules_out" \
         -v up_rules_out="$up_rules_out" \
-        -v sv_rules_out="$sv_rules_out" '
+        -v sv_rules_out="$sv_rules_out" \
+        -v now_ts="$now" '
         # load_list keeps both the matching keys (stripped of leading dot
         # and trailing :port for matching efficiency) and the original
         # rule string (for display + the per-rule output map).
@@ -309,6 +310,17 @@ probe_access() {
             else if (hier ~ /DIRECT/) direct[url]++
             else                      other[url]++
 
+            # Per-host hourly buckets for the time-series sparkline.
+            # 60 buckets across 24h = 24 minutes per bucket. Bucket 59 is
+            # "right now"; bucket 0 is "24h ago".
+            age = now_ts - ($1 + 0)
+            if (age >= 0 && age < 86400) {
+                b = 59 - int(age * 60 / 86400)
+                if (b < 0) b = 0
+                if (b > 59) b = 59
+                hist[url SUBSEP b]++
+            }
+
             r = rule_for(url, bx_exact, bx_wild); if (r != "") bx_hits[r]++
             r = rule_for(url, up_exact, up_wild); if (r != "") up_hits[r]++
             r = rule_for(url, sv_exact, sv_wild); if (r != "") sv_hits[r]++
@@ -316,7 +328,13 @@ probe_access() {
         END {
             for (h in count) {
                 d = direct[h]+0; p = parent[h]+0; o = other[h]+0
-                printf "%d\t%d\t%d\t%d\t%s\n", count[h], d, p, o, h > hosts_out
+                # Build CSV of 60 bucket counts so the renderer can draw a
+                # time-series sparkline per host.
+                bs = ""
+                for (b = 0; b < 60; b++) {
+                    bs = bs (b == 0 ? "" : ",") (hist[h SUBSEP b]+0)
+                }
+                printf "%d\t%d\t%d\t%d\t%s\t%s\n", count[h], d, p, o, h, bs > hosts_out
             }
             # Iterate the original (configured) rule list so zero-hit rules
             # are still emitted — the user wants to see their full ruleset.
@@ -811,7 +829,8 @@ build_probe_row() {
 # probes so widths line up vertically, but the right side shows the count
 # split (direct / parent / other) instead of a sparkline.
 build_top_host_row() {
-    local count=$1 direct=$2 parent=$3 other=$4 host=$5 left_w=$6 spark_w=$7
+    local count=$1 direct=$2 parent=$3 other=$4 host=$5 buckets_csv=$6
+    local left_w=$7 spark_w=$8
 
     # Cap host length so it doesn't blow past left_w.
     local host_w=$((left_w - 14))
@@ -823,45 +842,90 @@ build_top_host_row() {
         "$count" "$D" "$host_w" "$host" "$R")
     left=$(pad_r "$left_w" "$left")
 
-    # Split bar: rendering proportions of direct/parent/other.
-    local total=$count
-    (( total < 1 )) && total=1
-    local d_frac=$(( direct * spark_w / total ))
-    local p_frac=$(( parent * spark_w / total ))
-    local o_frac=$(( spark_w - d_frac - p_frac ))
-    (( o_frac < 0 )) && o_frac=0
-
-    # Tally suffix on the right edge with the exact numbers; the bar is the
-    # visual approximation. Fits inside spark_w by trimming bar_w accordingly.
+    # Tally with exact direct/parent split. Bar takes the rest of spark_w.
     local tally
     tally=$(printf '%sd:%s%-3d %sp:%s%-3d' "$D" "$R" "$direct" "$D" "$R" "$parent")
     local tally_v; tally_v=$(vlen "$tally")
     local bar_w=$((spark_w - tally_v - 1))
     (( bar_w < 4 )) && bar_w=4
 
-    local d_frac p_frac o_frac
-    d_frac=$(( direct * bar_w / total ))
-    p_frac=$(( parent * bar_w / total ))
-    o_frac=$(( bar_w - d_frac - p_frac ))
-    (( o_frac < 0 )) && o_frac=0
+    # Color the row by the dominant routing class.
+    local color="$D"
+    if (( direct > parent && direct > other )); then color="$FG_GRN"
+    elif (( parent > direct && parent > other )); then color="$FG_MAG"
+    elif (( other > 0 ));                        then color="$FG_RED"
+    fi
 
-    # ▰ = productive traffic (DIRECT/PARENT). ▱ = failed/unknown hierarchy
-    # (the borders-only shape clearly says "something happened here but it
-    # didn't land cleanly", distinct from a solid block).
-    local d_bar p_bar o_bar
-    d_bar=$(hr "$d_frac" "▰")
-    p_bar=$(hr "$p_frac" "▰")
-    o_bar=$(hr "$o_frac" "▱")
+    # Time-series sparkline of this host's traffic over the last 24h. Uses
+    # the same downsampling+blank-zero logic as the global rate sparkline,
+    # so quiet hours render as actual blank space instead of misleading
+    # low-block walls. Buckets are 24min each (60 buckets across 24h).
+    local spark; spark=$(time_sparkline "$buckets_csv" "$bar_w")
 
-    # 11 placeholders for 11 args: left, then three (color, bar, reset)
-    # triples, then space + tally. (The previous 10-placeholder format
-    # silently dropped the dim-segment reset and double-rendered tally.)
-    printf '%s    %s%s%s%s%s%s%s%s%s %s' \
-        "$left" \
-        "$FG_GRN" "$d_bar" "$R" \
-        "$FG_MAG" "$p_bar" "$R" \
-        "$D"      "$o_bar" "$R" \
-        "$tally"
+    printf '%s    %s%s%s %s' "$left" "$color" "$spark" "$R" "$tally"
+}
+
+# Render a time-series sparkline from a CSV of bucket counts. Same semantics
+# as sparkline() but operates on inline data instead of a hist file.
+time_sparkline() {
+    local csv=$1 target_w=$2
+    local IFS=','; local -a vals; vals=($csv); IFS=$' \t\n'
+    local n=${#vals[@]}
+    [ "$n" -eq 0 ] && return
+
+    # Downsample if more buckets than target columns.
+    if (( n > target_w )); then
+        local ds; ds=$(printf '%s\n' "${vals[@]}" | awk -v w="$target_w" '
+            { v[NR] = $1 + 0 }
+            END {
+                if (NR == 0) exit
+                for (i = 0; i < w; i++) {
+                    s = int(i * NR / w) + 1
+                    e = int((i+1) * NR / w)
+                    if (e < s) e = s
+                    sum = 0; cnt = 0
+                    for (j = s; j <= e; j++) { sum += v[j]; cnt++ }
+                    printf "%d\n", (cnt > 0) ? int(sum/cnt) : 0
+                }
+            }')
+        IFS=$'\n'; vals=($ds); IFS=$' \t\n'
+        n=${#vals[@]}
+    fi
+
+    local min max v out="" any_nz=0
+    min=999999; max=0
+    for v in "${vals[@]}"; do
+        local i=${v%.*}; i=${i:-0}
+        (( i == 0 )) && continue
+        any_nz=1
+        (( i < min )) && min=$i
+        (( i > max )) && max=$i
+    done
+    if (( any_nz == 0 )); then
+        # All buckets empty for this host — render blanks. The user should see
+        # nothing where there's nothing.
+        for v in "${vals[@]}"; do out+=" "; done
+        printf '%s' "$out"; return
+    fi
+    local range=$((max - min))
+    (( range == 0 )) && range=1
+    for v in "${vals[@]}"; do
+        local i=${v%.*}; i=${i:-0}
+        if (( i == 0 )); then
+            out+=" "
+        else
+            local idx=$(( (i - min) * 6 / range ))
+            (( idx < 0 )) && idx=0; (( idx > 6 )) && idx=6
+            out+="${SPARK_CHARS[$idx]}"
+        fi
+    done
+
+    # Right-pad to target_w if downsampling produced fewer chars.
+    local v_now; v_now=$(vlen "$out")
+    if (( v_now < target_w )); then
+        out=$(printf '%*s%s' $((target_w - v_now)) '' "$out")
+    fi
+    printf '%s' "$out"
 }
 
 # Build the rate row. The 1440-sample history (= 24h at 1-min resolution)
@@ -1090,10 +1154,10 @@ render() {
         move $row_y 1; printf '%s%s' "$(box_top 'Traffic' "$COLS")" "$CLR_EOL"; ((row_y++))
         move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$(build_rate_row "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"; ((row_y++))
         local i=0
-        while IFS=$'\t' read -r count direct parent other host; do
+        while IFS=$'\t' read -r count direct parent other host buckets_csv; do
             (( i >= max_hosts )) && break
             move $row_y 1
-            printf '%s%s' "$(box_row "$COLS" "$(build_top_host_row "$count" "$direct" "$parent" "$other" "$host" "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"
+            printf '%s%s' "$(box_row "$COLS" "$(build_top_host_row "$count" "$direct" "$parent" "$other" "$host" "$buckets_csv" "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"
             ((row_y++)); ((i++))
         done <<< "$top_hosts"
         move $row_y 1; printf '%s%s' "$(box_bot "$COLS")" "$CLR_EOL"; ((row_y++))
