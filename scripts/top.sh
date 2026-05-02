@@ -817,32 +817,38 @@ build_top_host_row() {
     local o_frac=$(( spark_w - d_frac - p_frac ))
     (( o_frac < 0 )) && o_frac=0
 
-    local d_bar p_bar o_bar
-    d_bar=$(hr "$d_frac" "▰")
-    p_bar=$(hr "$p_frac" "▰")
-    o_bar=$(hr "$o_frac" "▱")
-
-    # Tally suffix to the right of the bar (overlaid via fixed width).
+    # Tally suffix on the right edge with the exact numbers; the bar is the
+    # visual approximation. Fits inside spark_w by trimming bar_w accordingly.
     local tally
     tally=$(printf '%sd:%s%-3d %sp:%s%-3d' "$D" "$R" "$direct" "$D" "$R" "$parent")
     local tally_v; tally_v=$(vlen "$tally")
     local bar_w=$((spark_w - tally_v - 1))
     (( bar_w < 4 )) && bar_w=4
 
-    # Re-fit bars to bar_w
+    local d_frac p_frac o_frac
     d_frac=$(( direct * bar_w / total ))
     p_frac=$(( parent * bar_w / total ))
     o_frac=$(( bar_w - d_frac - p_frac ))
     (( o_frac < 0 )) && o_frac=0
+
+    # Char choice matters here: ▰ (filled block) for productive traffic
+    # (DIRECT or PARENT), ░ (light shade) for "other" — failed/unknown
+    # hierarchy. Light-shade is *visually* much sparser than the filled
+    # block, so a row that's all errors no longer reads as "lots of
+    # activity". The d:/p: tally on the right reveals the exact split.
+    local d_bar p_bar o_bar
     d_bar=$(hr "$d_frac" "▰")
     p_bar=$(hr "$p_frac" "▰")
-    o_bar=$(hr "$o_frac" "▱")
+    o_bar=$(hr "$o_frac" "░")
 
-    printf '%s    %s%s%s%s%s%s%s%s %s' \
+    # 11 placeholders for 11 args: left, then three (color, bar, reset)
+    # triples, then space + tally. (The previous 10-placeholder format
+    # silently dropped the dim-segment reset and double-rendered tally.)
+    printf '%s    %s%s%s%s%s%s%s%s%s %s' \
         "$left" \
         "$FG_GRN" "$d_bar" "$R" \
         "$FG_MAG" "$p_bar" "$R" \
-        "$D"     "$o_bar" "$R" \
+        "$D"      "$o_bar" "$R" \
         "$tally"
 }
 
