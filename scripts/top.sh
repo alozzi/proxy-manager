@@ -557,24 +557,38 @@ sparkline() {
     fi
     [ ${#vals[@]} -eq 0 ] && return
 
-    local min max v out=""
+    # Zero-value buckets are treated as "no data" (no probe / no traffic in
+    # that minute) and render as blank space, NOT as the lowest sparkline
+    # glyph. Otherwise long stretches of zero-traffic look like a low wall
+    # of ▁ chars which falsely implies activity. min/max are computed over
+    # non-zero values so the visible range maps to the actual signal.
+    local min max v out="" any_nonzero=0
     min=999999; max=0
     for v in "${vals[@]}"; do
         local i; i=${v%.*}; i=${i:-0}
+        (( i == 0 )) && continue
+        any_nonzero=1
         (( i < min )) && min=$i
         (( i > max )) && max=$i
     done
+    if (( any_nonzero == 0 )); then
+        # Genuinely zero history — show a flat ground line of dim ▁ so
+        # the user can tell the sparkline area exists but is silent.
+        for v in "${vals[@]}"; do out+="${SPARK_CHARS[0]}"; done
+        printf '%s' "$out"; return
+    fi
     local range=$((max - min))
-    if (( range == 0 )); then
-        for v in "${vals[@]}"; do out+="${SPARK_CHARS[3]}"; done
-    else
-        for v in "${vals[@]}"; do
-            local i; i=${v%.*}; i=${i:-0}
+    (( range == 0 )) && range=1
+    for v in "${vals[@]}"; do
+        local i; i=${v%.*}; i=${i:-0}
+        if (( i == 0 )); then
+            out+=" "
+        else
             local idx=$(( (i - min) * 6 / range ))
             (( idx < 0 )) && idx=0; (( idx > 6 )) && idx=6
             out+="${SPARK_CHARS[$idx]}"
-        done
-    fi
+        fi
+    done
     printf '%s' "$out"
 }
 
@@ -831,15 +845,13 @@ build_top_host_row() {
     o_frac=$(( bar_w - d_frac - p_frac ))
     (( o_frac < 0 )) && o_frac=0
 
-    # Char choice matters here: ▰ (filled block) for productive traffic
-    # (DIRECT or PARENT), ░ (light shade) for "other" — failed/unknown
-    # hierarchy. Light-shade is *visually* much sparser than the filled
-    # block, so a row that's all errors no longer reads as "lots of
-    # activity". The d:/p: tally on the right reveals the exact split.
+    # ▰ = productive traffic (DIRECT/PARENT). ▱ = failed/unknown hierarchy
+    # (the borders-only shape clearly says "something happened here but it
+    # didn't land cleanly", distinct from a solid block).
     local d_bar p_bar o_bar
     d_bar=$(hr "$d_frac" "▰")
     p_bar=$(hr "$p_frac" "▰")
-    o_bar=$(hr "$o_frac" "░")
+    o_bar=$(hr "$o_frac" "▱")
 
     # 11 placeholders for 11 args: left, then three (color, bar, reset)
     # triples, then space + tally. (The previous 10-placeholder format
