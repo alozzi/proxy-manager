@@ -46,6 +46,7 @@ probe_container() {
     if [[ "$prev" == "up" && "$new_state" != "up" ]]; then
         local until_us=$(( ${EPOCHREALTIME/./} + 60000000 ))
         s_set alarm_until_us "$until_us"
+        s_set alarm_message "CONTAINER DOWN"
         rm -f "$STATE_DIR/muted"
         {
             printf '\033]9;Proxy container stopped\a'
@@ -83,17 +84,33 @@ probe_upstream_tcp() {
 }
 
 probe_vpn() {
+    local new_state="down"
     if command -v tailscale >/dev/null 2>&1; then
         local exit_id
         exit_id=$(sudo -n tailscale status --json 2>/dev/null \
                   | yq -p json -r '.ExitNodeStatus.ID // ""' 2>/dev/null)
-        if [ -n "$exit_id" ]; then s_set vpn "up"; return; fi
+        [ -n "$exit_id" ] && new_state="up"
     fi
-    if ip route 2>/dev/null | grep -q ' dev tun'; then
-        s_set vpn "up"
-    else
-        s_set vpn "down"
+    if [ "$new_state" = "down" ] && ip route 2>/dev/null | grep -q ' dev tun'; then
+        new_state="up"
     fi
+
+    # Alarm on VPN drop. Bypass-list internal hosts and upstream-routed
+    # traffic both depend on VPN reachability, so a drop is a real
+    # outage from the proxy user's perspective. Same 60s alarm window
+    # + OSC notification pattern as the container probe.
+    local prev; prev=$(s_get vpn '')
+    if [[ "$prev" == "up" && "$new_state" != "up" ]]; then
+        local until_us=$(( ${EPOCHREALTIME/./} + 60000000 ))
+        s_set alarm_until_us "$until_us"
+        s_set alarm_message "VPN DISCONNECTED"
+        rm -f "$STATE_DIR/muted"
+        {
+            printf '\033]9;VPN disconnected\a'
+            printf '\033]777;notify;VPN disconnected;Internal hosts and upstream proxy are unreachable\a'
+        } > /dev/tty 2>/dev/null
+    fi
+    s_set vpn "$new_state"
 }
 
 probe_cron() {
@@ -379,7 +396,7 @@ probe_alarm() {
         # reaches the user's terminal.
         [ -f "$STATE_DIR/muted" ] || printf '\a' > /dev/tty 2>/dev/null
     else
-        rm -f "$STATE_DIR/alarm_until_us" "$STATE_DIR/muted"
+        rm -f "$STATE_DIR/alarm_until_us" "$STATE_DIR/muted" "$STATE_DIR/alarm_message"
     fi
 }
 

@@ -633,7 +633,9 @@ render() {
     build_network_rows
     build_network_right_rows
 
-    # Disconnect-alarm banner.
+    # Disconnect-alarm banner. The reason ("CONTAINER DOWN", "VPN
+    # DISCONNECTED", etc.) is whatever the probe that fired the alarm
+    # wrote to alarm_message — falls back to a generic ALERT.
     local alarm_lbl=""
     local alarm_end; alarm_end=$(s_get alarm_until_us '')
     if [ -n "$alarm_end" ]; then
@@ -647,7 +649,8 @@ render() {
             fi
             local muted_tag=""
             [ -f "$STATE_DIR/muted" ] && muted_tag="$D [MUTED]$R"
-            alarm_lbl=$(printf '%s 🚨 CONTAINER DOWN %ss%s%s' "$_color" "$remain_s" "$R" "$muted_tag")
+            local alarm_msg; alarm_msg=$(s_get alarm_message 'ALERT')
+            alarm_lbl=$(printf '%s 🚨 %s %ss%s%s' "$_color" "$alarm_msg" "$remain_s" "$R" "$muted_tag")
         fi
     fi
 
