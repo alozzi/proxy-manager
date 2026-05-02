@@ -48,8 +48,8 @@ s_get() { [ -f "$STATE_DIR/$1" ] && cat "$STATE_DIR/$1" || printf '%s' "${2:-}";
 s_paused() { [ -f "$STATE_DIR/paused" ]; }
 
 hist_push() {
-    local f="$STATE_DIR/$1.hist" v="$2"
-    { [ -f "$f" ] && cat "$f"; echo "$v"; } | tail -n 256 > "$f.tmp" && mv "$f.tmp" "$f"
+    local f="$STATE_DIR/$1.hist" v="$2" max="${3:-256}"
+    { [ -f "$f" ] && cat "$f"; echo "$v"; } | tail -n "$max" > "$f.tmp" && mv "$f.tmp" "$f"
 }
 
 # ─── Probes ───────────────────────────────────────────────────────────────
@@ -169,9 +169,16 @@ probe_routing() {
 
 # Live access-log probe. Reads the squid container's /var/log/squid/access.log
 # via `docker exec`, computes:
-#   • request rate over the last 1 second  → sparkline-able sample
-#   • top destination hosts over the last 60 seconds, split by hierarchy
-#     (DIRECT vs PARENT — i.e. bypass route vs upstream-proxy route)
+#   • a fresh per-minute request count, appended to a 1440-sample circular
+#     history (= 24h at one-minute resolution); sparkline downsamples that
+#     to whatever column width is available.
+#   • top destination hosts over the last 24 hours, split by hierarchy
+#     (DIRECT vs PARENT — i.e. bypass route vs upstream-proxy route).
+#   • a total request count across the 24h window.
+#
+# On the first invocation, the per-minute history is *backfilled* from the
+# log so the sparkline shows real history immediately rather than building
+# up from zero.
 probe_access() {
     container_running_quick() {
         docker ps --filter "name=^${CONTAINER_NAME}$" --format '{{.Names}}' 2>/dev/null \
@@ -179,32 +186,62 @@ probe_access() {
     }
     if ! container_running_quick; then
         s_set access_rate 0
-        hist_push access_rate 0
+        s_set total_24h 0
         s_set top_hosts ""
+        hist_push access_rate 0 1440
         return
     fi
+
     local raw="$STATE_DIR/.access.raw"
-    docker exec "$CONTAINER_NAME" tail -n 2000 /var/log/squid/access.log 2>/dev/null > "$raw"
+    local now; now=$(date +%s)
+    local cut_24h=$((now - 86400))
+
+    # Stream-filter the entire access.log down to the last 24 hours. Awk does
+    # the timestamp comparison on the wire so we don't materialize gigabytes.
+    docker exec "$CONTAINER_NAME" cat /var/log/squid/access.log 2>/dev/null \
+        | awk -v cut="$cut_24h" '$1 + 0 >= cut' > "$raw"
+
     if [ ! -s "$raw" ]; then
         s_set access_rate 0
-        hist_push access_rate 0
+        s_set total_24h 0
         s_set top_hosts ""
+        hist_push access_rate 0 1440
         rm -f "$raw"
         return
     fi
-    local now; now=$(date +%s)
 
-    # Rate: entries with timestamp in the last second.
+    # Current minute's request count — the freshest sparkline sample.
     local rate
-    rate=$(awk -v cut=$((now - 1)) '$1 >= cut' "$raw" | wc -l)
+    rate=$(awk -v cut=$((now - 60)) '$1 + 0 >= cut' "$raw" | wc -l)
     s_set access_rate "$rate"
-    hist_push access_rate "$rate"
 
-    # Top hosts in the last 60 seconds. Squid's default log format:
-    #   ts dur clientIP cacheRes/code bytes method url user hier/peerIP mime
-    # For CONNECT, $7 is "host:port"; for HTTP, "scheme://host[:port]/path".
-    awk -v cut=$((now - 60)) '
-        $1 + 0 < cut { next }
+    # First-run backfill: bin every entry into per-minute buckets relative to
+    # `now` so the sparkline starts populated with real 24h history.
+    if [ ! -f "$STATE_DIR/access_backfilled" ]; then
+        awk -v now="$now" '
+            BEGIN { for (i = 0; i < 1440; i++) bucket[i] = 0 }
+            {
+                age_min = int((now - $1) / 60)
+                if (age_min >= 1 && age_min < 1440) bucket[1439 - age_min]++
+            }
+            END {
+                # Emit 1439 historical buckets; the current minute is appended
+                # below by hist_push so this single render frame already shows
+                # a fully-populated 24h sparkline.
+                for (i = 0; i < 1439; i++) print bucket[i]
+            }
+        ' "$raw" > "$STATE_DIR/access_rate.hist"
+        echo "$rate" >> "$STATE_DIR/access_rate.hist"
+        touch "$STATE_DIR/access_backfilled"
+    else
+        hist_push access_rate "$rate" 1440
+    fi
+
+    # 24h total request count.
+    s_set total_24h "$(wc -l < "$raw")"
+
+    # Top destination hosts across the full 24h window.
+    awk '
         {
             url = $7
             sub(/[?#].*$/, "", url)
@@ -319,7 +356,7 @@ start_probes() {
     probe_loop probe_auth_manager   1   & PROBE_PIDS+=($!)
     probe_loop probe_log            1   & PROBE_PIDS+=($!)
     probe_loop probe_urls           1   & PROBE_PIDS+=($!)
-    probe_loop probe_access         1   & PROBE_PIDS+=($!)
+    probe_loop probe_access        60   & PROBE_PIDS+=($!)
     probe_loop probe_upstream_tcp   5   & PROBE_PIDS+=($!)
     probe_loop probe_vpn            5   & PROBE_PIDS+=($!)
     probe_loop probe_routing       30   & PROBE_PIDS+=($!)
@@ -401,11 +438,40 @@ box_row() {
 
 # ─── Sparkline ────────────────────────────────────────────────────────────
 SPARK_CHARS=(▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
+# sparkline KEY [TARGET_W]
+#   KEY       — name of the .hist file under $STATE_DIR (without extension)
+#   TARGET_W  — optional: bucket-average the input down to TARGET_W samples.
+#               Useful when the history is much longer than the column width
+#               (e.g. 1440 minutes of access data into a ~76-char box).
 sparkline() {
     local f="$STATE_DIR/$1.hist"
+    local target_w="${2:-0}"
     [ -f "$f" ] || { printf ''; return; }
-    local vals; mapfile -t vals < "$f"
+
+    local vals
+    if (( target_w > 0 )); then
+        # Awk-driven bucket-averaging: faster than a bash for-loop and runs
+        # in a single subshell. Falls through to identity when N <= TARGET_W.
+        mapfile -t vals < <(awk -v w="$target_w" '
+            { v[NR] = $1 + 0 }
+            END {
+                if (NR == 0) exit
+                if (NR <= w) { for (i=1; i<=NR; i++) print v[i]; exit }
+                for (i=0; i<w; i++) {
+                    s = int(i * NR / w) + 1
+                    e = int((i+1) * NR / w)
+                    if (e < s) e = s
+                    sum = 0; cnt = 0
+                    for (j=s; j<=e; j++) { sum += v[j]; cnt++ }
+                    print (cnt > 0 ? int(sum/cnt) : 0)
+                }
+            }
+        ' "$f")
+    else
+        mapfile -t vals < "$f"
+    fi
     [ ${#vals[@]} -eq 0 ] && return
+
     local min max v out=""
     min=999999; max=0
     for v in "${vals[@]}"; do
@@ -644,18 +710,23 @@ build_top_host_row() {
         "$tally"
 }
 
-# Build the rate row (req/s with sparkline) using the same width math as
-# the URL probe rows so it sits flush in the Traffic box.
+# Build the rate row. The 1440-sample history (= 24h at 1-min resolution)
+# is bucket-averaged into spark_w columns by the sparkline helper so the
+# whole day fits whatever width the layout gives us.
 build_rate_row() {
     local left_w=$1 spark_w=$2
-    local rate; rate=$(s_get access_rate '0')
+    local rate total_24h
+    rate=$(s_get access_rate '0')
+    total_24h=$(s_get total_24h '0')
 
     local left
-    left=$(printf '%-9s %s%-*s%s  %s%4s req/s%s' \
-        "rate" "$D" 24 "(last 1s)" "$R" "$FG_CYA" "$rate" "$R")
+    left=$(printf '%-9s %s%-*s%s  %s%4s req/min%s  %s%s req/24h%s' \
+        "rate" "$D" 24 "(last min, 24h hist)" "$R" \
+        "$FG_CYA" "$rate" "$R" \
+        "$D" "$total_24h" "$R")
     left=$(pad_r "$left_w" "$left")
 
-    local spark; spark=$(sparkline access_rate)
+    local spark; spark=$(sparkline access_rate "$spark_w")
     local spark_v; spark_v=$(vlen "$spark")
     if (( spark_v < spark_w )); then
         spark=$(printf '%*s%s' $((spark_w - spark_v)) '' "$spark")
