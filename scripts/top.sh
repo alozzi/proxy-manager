@@ -376,18 +376,22 @@ probe_urls() {
     local prod_raw="$STATE_DIR/.url_prod.raw"
     rm -f "$direct_raw" "$up_raw" "$prod_raw"
 
+    # -k (insecure) because corporate parent proxies often MITM TLS for
+    # upstream-routed traffic — we just want a reachability+latency probe,
+    # not a cert-validity check. Browsers handle the corporate CA via OS
+    # trust store; this script doesn't need to.
     if [ -n "$TEST_DIRECT_URL" ]; then
-        ( curl -x "http://localhost:${LOCAL_PORT}" -I "$TEST_DIRECT_URL" \
+        ( curl -x "http://localhost:${LOCAL_PORT}" -k -I "$TEST_DIRECT_URL" \
             --connect-timeout 4 -s -o /dev/null \
             -w '%{http_code} %{time_total}\n' > "$direct_raw" 2>/dev/null ) &
     fi
     if [ -n "$TEST_UPSTREAM_URL" ]; then
-        ( curl -x "http://localhost:${LOCAL_PORT}" -I "$TEST_UPSTREAM_URL" \
+        ( curl -x "http://localhost:${LOCAL_PORT}" -k -I "$TEST_UPSTREAM_URL" \
             --connect-timeout 4 -s -o /dev/null \
             -w '%{http_code} %{time_total}\n' > "$up_raw" 2>/dev/null ) &
     fi
     if [ -n "$TEST_PRODUCTION_URL" ]; then
-        ( curl -x "http://localhost:${LOCAL_PORT}" -I "$TEST_PRODUCTION_URL" \
+        ( curl -x "http://localhost:${LOCAL_PORT}" -k -I "$TEST_PRODUCTION_URL" \
             --connect-timeout 4 -s -o /dev/null \
             -w '%{http_code} %{time_total}\n' > "$prod_raw" 2>/dev/null ) &
     fi
