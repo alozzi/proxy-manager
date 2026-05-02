@@ -140,6 +140,99 @@ probe_log() {
     tail -n 500 "$LOG_FILE" > "$STATE_DIR/log.tmp" && mv "$STATE_DIR/log.tmp" "$STATE_DIR/log"
 }
 
+# Static-config snapshot: how many entries are configured for each kind of
+# routing decision and when the corresponding file was last edited. Cheap.
+probe_routing() {
+    count_lines() {
+        [ -f "$1" ] || { echo 0; return; }
+        grep -vE '^[[:space:]]*(#|$)' "$1" 2>/dev/null | wc -l
+    }
+    file_age() {
+        [ -f "$1" ] || { echo "—"; return; }
+        local mt; mt=$(stat -c '%Y' "$1" 2>/dev/null)
+        [ -z "$mt" ] && { echo "—"; return; }
+        local age=$(( $(date +%s) - mt ))
+        if   (( age < 60 ));      then printf '%ds' "$age"
+        elif (( age < 3600 ));    then printf '%dm' $((age/60))
+        elif (( age < 86400 ));   then printf '%dh' $((age/3600))
+        elif (( age < 86400*30 ));then printf '%dd' $((age/86400))
+        else                           printf '%dmo' $((age/(86400*30)))
+        fi
+    }
+    s_set routing_bypass    "$(count_lines "$BYPASS_FILE")"
+    s_set routing_upstream  "$(count_lines "$DOMAINS_FILE")"
+    s_set routing_services  "$(count_lines "$PORTS_FILE")"
+    s_set routing_age_bypass    "$(file_age "$BYPASS_FILE")"
+    s_set routing_age_upstream  "$(file_age "$DOMAINS_FILE")"
+    s_set routing_age_services  "$(file_age "$PORTS_FILE")"
+}
+
+# Live access-log probe. Reads the squid container's /var/log/squid/access.log
+# via `docker exec`, computes:
+#   • request rate over the last 1 second  → sparkline-able sample
+#   • top destination hosts over the last 60 seconds, split by hierarchy
+#     (DIRECT vs PARENT — i.e. bypass route vs upstream-proxy route)
+probe_access() {
+    container_running_quick() {
+        docker ps --filter "name=^${CONTAINER_NAME}$" --format '{{.Names}}' 2>/dev/null \
+            | grep -q "^${CONTAINER_NAME}$"
+    }
+    if ! container_running_quick; then
+        s_set access_rate 0
+        hist_push access_rate 0
+        s_set top_hosts ""
+        return
+    fi
+    local raw="$STATE_DIR/.access.raw"
+    docker exec "$CONTAINER_NAME" tail -n 2000 /var/log/squid/access.log 2>/dev/null > "$raw"
+    if [ ! -s "$raw" ]; then
+        s_set access_rate 0
+        hist_push access_rate 0
+        s_set top_hosts ""
+        rm -f "$raw"
+        return
+    fi
+    local now; now=$(date +%s)
+
+    # Rate: entries with timestamp in the last second.
+    local rate
+    rate=$(awk -v cut=$((now - 1)) '$1 >= cut' "$raw" | wc -l)
+    s_set access_rate "$rate"
+    hist_push access_rate "$rate"
+
+    # Top hosts in the last 60 seconds. Squid's default log format:
+    #   ts dur clientIP cacheRes/code bytes method url user hier/peerIP mime
+    # For CONNECT, $7 is "host:port"; for HTTP, "scheme://host[:port]/path".
+    awk -v cut=$((now - 60)) '
+        $1 + 0 < cut { next }
+        {
+            url = $7
+            sub(/[?#].*$/, "", url)
+            sub(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "", url)   # strip scheme
+            sub(/\/.*$/, "", url)                           # strip path
+            sub(/:[0-9]+$/, "", url)                        # strip port
+
+            hier = $9
+            sub(/\/.*$/, "", hier)
+
+            count[url]++
+            if (hier ~ /PARENT/)      parent[url]++
+            else if (hier ~ /DIRECT/) direct[url]++
+            else                      other[url]++
+        }
+        END {
+            for (h in count) {
+                d = direct[h] + 0
+                p = parent[h] + 0
+                o = other[h]  + 0
+                printf "%d\t%d\t%d\t%d\t%s\n", count[h], d, p, o, h
+            }
+        }
+    ' "$raw" | sort -rn | head -10 > "$STATE_DIR/top_hosts.tmp"
+    mv "$STATE_DIR/top_hosts.tmp" "$STATE_DIR/top_hosts"
+    rm -f "$raw"
+}
+
 # Single coordinator: fires direct + upstream URL probes in parallel and
 # only appends to either history once both complete. Uses HEAD via the local
 # proxy and parses the curl `time_total` so the latency reflects what
@@ -226,8 +319,10 @@ start_probes() {
     probe_loop probe_auth_manager   1   & PROBE_PIDS+=($!)
     probe_loop probe_log            1   & PROBE_PIDS+=($!)
     probe_loop probe_urls           1   & PROBE_PIDS+=($!)
+    probe_loop probe_access         1   & PROBE_PIDS+=($!)
     probe_loop probe_upstream_tcp   5   & PROBE_PIDS+=($!)
     probe_loop probe_vpn            5   & PROBE_PIDS+=($!)
+    probe_loop probe_routing       30   & PROBE_PIDS+=($!)
     probe_loop probe_cron          60   & PROBE_PIDS+=($!)
     probe_loop probe_alarm          1   & PROBE_PIDS+=($!)
 }
@@ -434,6 +529,24 @@ build_network_rows() {
         down) NET_ROWS+=("$(cell_kv $lw 'VPN' "${FG_YEL}● Not connected$R   ${D}(advisory)$R")") ;;
         *)    NET_ROWS+=("$(cell_kv $lw 'VPN' "$D—$R")") ;;
     esac
+    # Routing config snapshot — counts + the freshest list's age.
+    local rb ru rs ab au as freshest
+    rb=$(s_get routing_bypass   '0')
+    ru=$(s_get routing_upstream '0')
+    rs=$(s_get routing_services '0')
+    ab=$(s_get routing_age_bypass   '—')
+    au=$(s_get routing_age_upstream '—')
+    as=$(s_get routing_age_services '—')
+    # Pick the most recently edited list as the "Last edit" indicator.
+    freshest=""
+    for pair in "bypass:$ab" "routes:$au" "services:$as"; do
+        local t="${pair#*:}"; [[ "$t" == "—" ]] && continue
+        freshest="${pair%%:*} $t ago"
+        break
+    done
+    NET_ROWS+=("$(cell_kv $lw 'Routing' \
+        "${FG_GRN}$rb$R ${D}bypass$R · ${FG_CYA}$ru$R ${D}upstream$R · ${FG_MAG}$rs$R ${D}services$R")")
+    [ -n "$freshest" ] && NET_ROWS+=("$(cell_kv $lw 'Last edit' "${D}$freshest$R")")
 }
 
 build_probe_row() {
@@ -475,6 +588,81 @@ build_probe_row() {
         spark="${plain: -$spark_w}"
     fi
 
+    printf '%s    %s%s%s' "$left" "$FG_CYA" "$spark" "$R"
+}
+
+# Build a top-host table row. Uses the same left/spark layout as the latency
+# probes so widths line up vertically, but the right side shows the count
+# split (direct / parent / other) instead of a sparkline.
+build_top_host_row() {
+    local count=$1 direct=$2 parent=$3 other=$4 host=$5 left_w=$6 spark_w=$7
+
+    # Cap host length so it doesn't blow past left_w.
+    local host_w=$((left_w - 14))
+    (( host_w < 16 )) && host_w=16
+    [ "${#host}" -gt "$host_w" ] && host="${host:0:$((host_w-1))}…"
+
+    local left
+    left=$(printf '%5d %s%-*s%s' \
+        "$count" "$D" "$host_w" "$host" "$R")
+    left=$(pad_r "$left_w" "$left")
+
+    # Split bar: rendering proportions of direct/parent/other.
+    local total=$count
+    (( total < 1 )) && total=1
+    local d_frac=$(( direct * spark_w / total ))
+    local p_frac=$(( parent * spark_w / total ))
+    local o_frac=$(( spark_w - d_frac - p_frac ))
+    (( o_frac < 0 )) && o_frac=0
+
+    local d_bar p_bar o_bar
+    d_bar=$(hr "$d_frac" "▰")
+    p_bar=$(hr "$p_frac" "▰")
+    o_bar=$(hr "$o_frac" "▱")
+
+    # Tally suffix to the right of the bar (overlaid via fixed width).
+    local tally
+    tally=$(printf '%sd:%s%-3d %sp:%s%-3d' "$D" "$R" "$direct" "$D" "$R" "$parent")
+    local tally_v; tally_v=$(vlen "$tally")
+    local bar_w=$((spark_w - tally_v - 1))
+    (( bar_w < 4 )) && bar_w=4
+
+    # Re-fit bars to bar_w
+    d_frac=$(( direct * bar_w / total ))
+    p_frac=$(( parent * bar_w / total ))
+    o_frac=$(( bar_w - d_frac - p_frac ))
+    (( o_frac < 0 )) && o_frac=0
+    d_bar=$(hr "$d_frac" "▰")
+    p_bar=$(hr "$p_frac" "▰")
+    o_bar=$(hr "$o_frac" "▱")
+
+    printf '%s    %s%s%s%s%s%s%s%s %s' \
+        "$left" \
+        "$FG_GRN" "$d_bar" "$R" \
+        "$FG_MAG" "$p_bar" "$R" \
+        "$D"     "$o_bar" "$R" \
+        "$tally"
+}
+
+# Build the rate row (req/s with sparkline) using the same width math as
+# the URL probe rows so it sits flush in the Traffic box.
+build_rate_row() {
+    local left_w=$1 spark_w=$2
+    local rate; rate=$(s_get access_rate '0')
+
+    local left
+    left=$(printf '%-9s %s%-*s%s  %s%4s req/s%s' \
+        "rate" "$D" 24 "(last 1s)" "$R" "$FG_CYA" "$rate" "$R")
+    left=$(pad_r "$left_w" "$left")
+
+    local spark; spark=$(sparkline access_rate)
+    local spark_v; spark_v=$(vlen "$spark")
+    if (( spark_v < spark_w )); then
+        spark=$(printf '%*s%s' $((spark_w - spark_v)) '' "$spark")
+    elif (( spark_v > spark_w )); then
+        local plain="${spark//$'\e['*([0-9;])[a-zA-Z]/}"
+        spark="${plain: -$spark_w}"
+    fi
     printf '%s    %s%s%s' "$left" "$FG_CYA" "$spark" "$R"
 }
 
@@ -605,7 +793,33 @@ render() {
     move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$(build_probe_row 'upstream' "$uu" url_upstream "${TEST_UPSTREAM_URL:-(not set)}" "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"; ((row_y++))
     move $row_y 1; printf '%s%s' "$(box_bot "$COLS")" "$CLR_EOL"; ((row_y++))
 
-    # 5. Log (bottom-anchored)
+    # 5. Traffic — live request rate + top destinations from access.log.
+    # Hidden when too narrow / no data so we don't waste vertical space.
+    local top_hosts; top_hosts=$(s_get top_hosts '')
+    local n_hosts=0
+    [ -n "$top_hosts" ] && n_hosts=$(grep -c . <<< "$top_hosts")
+    # Cap visible host rows to whatever's left after log gets a 5-row minimum.
+    local max_hosts=8
+    local traffic_h=$((3 + n_hosts))                 # top + rate + bot + N hosts
+    (( n_hosts > max_hosts )) && { traffic_h=$((3 + max_hosts)); n_hosts=$max_hosts; }
+
+    if (( n_hosts > 0 )); then
+        move $row_y 1; printf '%s%s' "$(box_top 'Traffic' "$COLS")" "$CLR_EOL"; ((row_y++))
+        move $row_y 1; printf '%s%s' "$(box_row "$COLS" "$(build_rate_row "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"; ((row_y++))
+        local i=0
+        while IFS=$'\t' read -r count direct parent other host; do
+            (( i >= max_hosts )) && break
+            move $row_y 1
+            printf '%s%s' "$(box_row "$COLS" "$(build_top_host_row "$count" "$direct" "$parent" "$other" "$host" "$probe_left_w" "$probe_spark_w")")" "$CLR_EOL"
+            ((row_y++)); ((i++))
+        done <<< "$top_hosts"
+        move $row_y 1; printf '%s%s' "$(box_bot "$COLS")" "$CLR_EOL"; ((row_y++))
+        # Subtract the consumed rows from log_h.
+        log_h=$((log_h - traffic_h))
+        (( log_h < 3 )) && log_h=3
+    fi
+
+    # 6. Log (bottom-anchored)
     if (( SHOW_LOG == 1 )); then
         move $row_y 1; printf '%s%s' "$(box_top 'Log' "$COLS")" "$CLR_EOL"; ((row_y++))
         local log; log=$(s_get log '')
